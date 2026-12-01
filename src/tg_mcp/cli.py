@@ -103,7 +103,7 @@ def print_qr(url: str) -> None:
     sys.stdout.flush()
 
 
-async def login(cfg: Config) -> int:
+async def login(cfg: Config, wait_s: int = 300) -> int:
     from telethon import errors
 
     ensure_home(cfg.home)
@@ -118,7 +118,7 @@ async def login(cfg: Config) -> int:
             return 0
         qr = await client.qr_login()
         print("Scan this code in Telegram on your phone: Settings > Devices > Link Desktop Device.\n")
-        deadline = time.monotonic() + 300
+        deadline = time.monotonic() + wait_s
         while True:
             print_qr(qr.url)
             wait = max(5.0, (qr.expires.timestamp() - time.time()))
@@ -267,7 +267,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     p_serve.add_argument("--host")
     p_serve.add_argument("--port", type=int)
-    sub.add_parser("login", help="log in by scanning a QR code")
+    p_login = sub.add_parser("login", help="log in by scanning a QR code")
+    p_login.add_argument("--wait", type=int, default=300, help="seconds to keep offering fresh QR codes")
     sub.add_parser("logout", help="revoke this server's Telegram session")
     sub.add_parser("init", help="create the settings folder with a config template")
     p_token = sub.add_parser("token", help="create the HTTP bearer token")
@@ -288,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
                 cfg = replace(cfg, http_host=args.host or cfg.http_host, http_port=args.port or cfg.http_port)
             return asyncio.run(serve(cfg, args.transport))
         if args.command == "login":
-            return asyncio.run(login(cfg))
+            return asyncio.run(login(cfg, args.wait))
         if args.command == "logout":
             return asyncio.run(logout(cfg))
         if args.command == "init":
