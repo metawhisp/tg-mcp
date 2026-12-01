@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+# never commit runtime state or secrets
+.env
+*.env
+*.session
+*.session-journal
+*.db
+*.db-wal
+*.db-shm
+audit.jsonl
+*.log
