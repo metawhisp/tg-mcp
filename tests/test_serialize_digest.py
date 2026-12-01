@@ -68,7 +68,6 @@ def test_digest_signals_group(owner):
     tag = make_message(
         "@owner_name can you check?", entities=[mention_entity("@owner_name can you check?", "@owner_name")]
     )
-    tag.sender = make_user(OTHER_ID)
     reply = make_message("done", id=2, reply_to=77)
     chatter = make_message("lol", id=3)
     assert signals_for("supergroup", [tag], owner, set(), 0) == (True, True, ["tag", "question_mark"])
