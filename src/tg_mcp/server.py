@@ -28,6 +28,7 @@ from .digest import unread_digest as build_digest
 from .export import ExportJob, new_job, run_export
 from .guard import AuditLog, Denied, SendList, inside, safe_filename, unique_path
 from .media import MediaError, fetch_view
+from .mentions import tag_reason
 from .replies import wait_for_reply as wait_reply_core
 from .serialize import chat_brief, display_name, iso, message_dict, usernames
 from .store import Store
@@ -133,6 +134,13 @@ def build_server(app: App) -> MCPServer:
 
     def me_id() -> int:
         return tg.me.id
+
+    def as_dict(m: Any, forum: bool, chat: dict[str, Any] | None = None) -> dict[str, Any]:
+        """message_dict plus tags_owner, decided by the same rule as the mention queue."""
+        item = message_dict(m, is_forum=forum, chat=chat)
+        if tag_reason(m, tg.owner, getattr(m, "sender", None)):
+            item["tags_owner"] = True
+        return item
 
     # ------------------------------------------------------------------ reading
 
@@ -246,7 +254,8 @@ def build_server(app: App) -> MCPServer:
         topic_id: TopicId = None,
     ) -> CallToolResult:
         """Read messages, oldest first. Each has id, sender, text, out (sent by the owner),
-        reply_to, topic_id, links, mentions, media and forward info. Does not mark anything read."""
+        reply_to, topic_id, links, mentions, media, forward info, and tags_owner when the message
+        is a real @-tag of the owner. Does not mark anything read."""
         entity = await tg.resolve(chat)
         forum = await forum_of(entity)
         get = functools.partial(app.client.get_messages, entity, reply_to=topic_id)
@@ -260,9 +269,9 @@ def build_server(app: App) -> MCPServer:
             elif mode == "after":
                 msgs = await get(limit=limit, offset_id=message_id, reverse=True)
             else:
-                half = max(1, limit // 2)
-                older = await get(limit=limit - half, offset_id=message_id + 1)
-                newer = await get(limit=half, offset_id=message_id, reverse=True)
+                newer_n = limit // 2
+                older = await get(limit=limit - newer_n, offset_id=message_id + 1)  # includes the anchor
+                newer = await get(limit=newer_n, offset_id=message_id, reverse=True) if newer_n else []
                 msgs = list(older) + list(newer)
         else:
             raise ValueError("mode must be latest, before, after or around")
@@ -270,7 +279,7 @@ def build_server(app: App) -> MCPServer:
         return reply(
             {
                 "chat": chat_brief(entity, me_id()),
-                "messages": [message_dict(m, is_forum=forum) for m in items],
+                "messages": [as_dict(m, forum) for m in items],
             }
         )
 
@@ -293,14 +302,14 @@ def build_server(app: App) -> MCPServer:
             for m in msgs:
                 ent = m.chat
                 brief = chat_brief(ent, me_id()) if ent is not None else {"id": m.chat_id}
-                items.append(message_dict(m, is_forum=bool(getattr(ent, "forum", False)), chat=brief))
+                items.append(as_dict(m, bool(getattr(ent, "forum", False)), chat=brief))
             return reply({"messages": items})
         entity = await tg.resolve(chat)
         msgs = await app.client.get_messages(
             entity, search=query, limit=limit, from_user="me" if from_me else None, reply_to=topic_id
         )
         forum = await forum_of(entity)
-        return reply({"chat": chat_brief(entity, me_id()), "messages": [message_dict(m, is_forum=forum) for m in msgs]})
+        return reply({"chat": chat_brief(entity, me_id()), "messages": [as_dict(m, forum) for m in msgs]})
 
     @add(READ)
     async def list_topics(
@@ -453,7 +462,7 @@ def build_server(app: App) -> MCPServer:
         return reply(
             {
                 "chat": chat_brief(entity, me_id()),
-                "messages": [message_dict(m, is_forum=forum) for m in result.messages],
+                "messages": [as_dict(m, forum) for m in result.messages],
                 "next_after_id": max([after_id, *ids]),
                 "timed_out": result.timed_out,
                 "waited_s": result.waited_s,
