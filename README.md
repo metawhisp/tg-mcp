@@ -67,13 +67,21 @@ uv tool install "tg-mcp[voice] @ git+https://github.com/OWNER/tg-mcp"
    ```
 
    Put `TG_API_ID` and `TG_API_HASH` into `~/.config/tg-mcp/.env` (created with mode 600).
-3. Log in by scanning a QR code with the Telegram app (Settings → Devices → Link Desktop Device).
-   If you use two-step verification, you type the password into the terminal yourself.
+3. Log in. The server gets its own login, listed in Telegram under Settings → Devices,
+   and never borrows the session of another app or server. Either scan a QR code with the
+   Telegram app (Settings → Devices → Link Desktop Device):
 
    ```bash
    tg-mcp login
    ```
 
+   or type your phone number and the code Telegram sends you:
+
+   ```bash
+   tg-mcp login --phone
+   ```
+
+   If you use two-step verification, you type the password into the terminal yourself.
    The session file is stored with mode 600 and is never printed.
 4. Edit `~/.config/tg-mcp/config.toml` if you want more than read access.
 

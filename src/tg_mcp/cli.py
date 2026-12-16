@@ -103,9 +103,85 @@ def print_qr(url: str) -> None:
     sys.stdout.flush()
 
 
-async def login(cfg: Config, wait_s: int = 300) -> int:
+async def _ask(prompt: str, secret: bool = False) -> str:
+    """Read a line from the terminal without blocking the event loop that keeps Telegram connected."""
+    if secret:  # a password may legitimately start or end with a space
+        return await asyncio.to_thread(getpass.getpass, prompt)
+    return (await asyncio.to_thread(input, prompt)).strip()
+
+
+async def _password_step(client) -> bool:
+    """Two-step verification: the account's cloud password, typed by the owner."""
     from telethon import errors
 
+    for _ in range(3):
+        password = await _ask("Two-step verification password: ", secret=True)
+        try:
+            await client.sign_in(password=password)
+            return True
+        except errors.PasswordHashInvalidError:
+            print("Wrong password, try again.")
+    return False
+
+
+async def _qr_login(client, wait_s: int) -> bool:
+    from telethon import errors
+
+    qr = await client.qr_login()
+    print("Scan this code in Telegram on your phone: Settings > Devices > Link Desktop Device.\n")
+    deadline = time.monotonic() + wait_s
+    while True:
+        print_qr(qr.url)
+        wait = max(5.0, (qr.expires.timestamp() - time.time()))
+        try:
+            await qr.wait(timeout=wait)
+            return True
+        except TimeoutError:
+            if time.monotonic() > deadline:
+                print("Timed out waiting for the scan. Run `tg-mcp login` again.")
+                return False
+            await qr.recreate()
+            print("\nThe code expired; here is a fresh one.\n")
+        except errors.SessionPasswordNeededError:
+            return await _password_step(client)
+
+
+async def _phone_login(client) -> bool:
+    """Phone number, then the code Telegram sends, then the cloud password if the account has one."""
+    from telethon import errors
+
+    phone = await _ask("Phone number in international format (starting with +): ")
+    try:
+        sent = await client.send_code_request(phone)
+    except errors.PhoneNumberInvalidError:
+        print("Telegram does not accept this phone number.")
+        return False
+    except errors.FloodWaitError as exc:
+        print(f"Telegram asks to wait {exc.seconds} seconds before the next code.")
+        return False
+    print("Telegram sent a login code: a message from Telegram in your Telegram apps, or an SMS.")
+    for _ in range(3):
+        code = await _ask("Code: ")
+        try:
+            await client.sign_in(phone=phone, code=code, phone_code_hash=sent.phone_code_hash)
+            return True
+        except errors.PhoneCodeInvalidError:
+            print("Wrong code, try again.")
+        except errors.PhoneCodeExpiredError:
+            print("The code expired. Run `tg-mcp login --phone` again.")
+            return False
+        except errors.PhoneNumberUnoccupiedError:
+            print("No Telegram account uses this number. Sign up in a Telegram app first.")
+            return False
+        except errors.FloodWaitError as exc:
+            print(f"Telegram asks to wait {exc.seconds} seconds before the next attempt.")
+            return False
+        except errors.SessionPasswordNeededError:
+            return await _password_step(client)
+    return False
+
+
+async def login(cfg: Config, wait_s: int = 300, phone: bool = False) -> int:
     ensure_home(cfg.home)
     lock = SessionLock(cfg.lock_path)
     lock.acquire()
@@ -116,32 +192,9 @@ async def login(cfg: Config, wait_s: int = 300) -> int:
             me = await client.get_me()
             print(f"Already logged in (user id {me.id}). Use `tg-mcp logout` first to switch accounts.")
             return 0
-        qr = await client.qr_login()
-        print("Scan this code in Telegram on your phone: Settings > Devices > Link Desktop Device.\n")
-        deadline = time.monotonic() + wait_s
-        while True:
-            print_qr(qr.url)
-            wait = max(5.0, (qr.expires.timestamp() - time.time()))
-            try:
-                await qr.wait(timeout=wait)
-                break
-            except TimeoutError:
-                if time.monotonic() > deadline:
-                    print("Timed out waiting for the scan. Run `tg-mcp login` again.")
-                    return 1
-                await qr.recreate()
-                print("\nThe code expired; here is a fresh one.\n")
-            except errors.SessionPasswordNeededError:
-                for _ in range(3):
-                    password = getpass.getpass("Two-step verification password: ")
-                    try:
-                        await client.sign_in(password=password)
-                        break
-                    except errors.PasswordHashInvalidError:
-                        print("Wrong password, try again.")
-                else:
-                    return 1
-                break
+        ok = await (_phone_login(client) if phone else _qr_login(client, wait_s))
+        if not ok:
+            return 1
         me = await client.get_me()
         print(f"Logged in (user id {me.id}). Session saved to {cfg.session_path} (mode 600).")
         return 0
@@ -267,7 +320,8 @@ def main(argv: list[str] | None = None) -> int:
     p_serve.add_argument("--transport", choices=("stdio", "http"), default="stdio")
     p_serve.add_argument("--host")
     p_serve.add_argument("--port", type=int)
-    p_login = sub.add_parser("login", help="log in by scanning a QR code")
+    p_login = sub.add_parser("login", help="log in by QR code, or by phone number and code")
+    p_login.add_argument("--phone", action="store_true", help="log in with a phone number and a code from Telegram")
     p_login.add_argument("--wait", type=int, default=300, help="seconds to keep offering fresh QR codes")
     sub.add_parser("logout", help="revoke this server's Telegram session")
     sub.add_parser("init", help="create the settings folder with a config template")
@@ -289,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
                 cfg = replace(cfg, http_host=args.host or cfg.http_host, http_port=args.port or cfg.http_port)
             return asyncio.run(serve(cfg, args.transport))
         if args.command == "login":
-            return asyncio.run(login(cfg, args.wait))
+            return asyncio.run(login(cfg, args.wait, args.phone))
         if args.command == "logout":
             return asyncio.run(logout(cfg))
         if args.command == "init":
