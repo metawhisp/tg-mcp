@@ -105,6 +105,24 @@ tg-mcp launchd --write       # ~/Library/LaunchAgents/io.github.tg-mcp.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.tg-mcp.plist
 ```
 
+### Several accounts
+
+One server process serves one account: whoever logs in is the owner, and nothing in
+the code is tied to a particular account. For a second account, run a second instance
+with its own settings folder. Each folder has its own session, tag queue, audit log,
+token and port, so the accounts never share state.
+
+```bash
+tg-mcp --home ~/.config/tg-mcp-work init
+tg-mcp --home ~/.config/tg-mcp-work login
+# set [http] port = 8766 in ~/.config/tg-mcp-work/config.toml
+tg-mcp --home ~/.config/tg-mcp-work token
+tg-mcp --home ~/.config/tg-mcp-work launchd --label io.github.tg-mcp.work --write
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.tg-mcp.work.plist
+claude mcp add --transport http telegram-work http://127.0.0.1:8766/mcp \
+  --header "Authorization: Bearer $(grep TG_MCP_HTTP_TOKEN ~/.config/tg-mcp-work/.env | cut -d= -f2)"
+```
+
 ## Configuration
 
 `config.toml` (non-secret):
