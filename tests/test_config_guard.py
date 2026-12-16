@@ -104,3 +104,26 @@ def test_audit_log_is_jsonl_and_private(tmp_path):
     lines = (tmp_path / "audit.jsonl").read_text().splitlines()
     assert len(lines) == 2 and '"привет"' in lines[0]
     assert stat.S_IMODE(os.stat(tmp_path / "audit.jsonl").st_mode) == 0o600
+
+
+def test_download_folder_is_created_owner_only(tmp_path):
+    import stat
+
+    from tg_mcp.guard import unique_path
+
+    target = tmp_path / "a" / "files"
+    unique_path(target, "x.jpg")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o700
+
+
+def test_private_dir_leaves_an_existing_folder_alone(tmp_path):
+    import os
+    import stat
+
+    from tg_mcp.guard import private_dir
+
+    chosen = tmp_path / "Downloads"
+    chosen.mkdir()
+    os.chmod(chosen, 0o755)
+    private_dir(chosen)
+    assert stat.S_IMODE(chosen.stat().st_mode) == 0o755

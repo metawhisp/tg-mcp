@@ -67,8 +67,17 @@ def safe_filename(name: str, fallback: str) -> str:
     return name[:150] or fallback
 
 
+def private_dir(path: Path) -> Path:
+    """Create a folder only the owner can open (mode 700). An existing folder keeps its mode:
+    it may be one the owner chose, like ~/Downloads, and is theirs to set."""
+    if not path.is_dir():
+        path.mkdir(parents=True, exist_ok=True)
+        os.chmod(path, 0o700)
+    return path
+
+
 def unique_path(directory: Path, name: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
+    private_dir(directory)
     candidate = directory / name
     stem, suffix = os.path.splitext(name)
     n = 1

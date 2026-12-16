@@ -54,3 +54,31 @@ def test_rejects_foreign_host_and_origin_even_with_token(tmp_path):
         assert evil_origin.status_code in (400, 403)
         local_origin = client.post("/mcp", json=INIT, headers={**auth, "origin": "http://localhost:8765"})
         assert local_origin.status_code == 200
+
+
+def test_busy_port_fails_fast_with_a_clear_error():
+    import socket
+
+    from tg_mcp.http import listen_socket
+
+    taken = socket.create_server(("127.0.0.1", 0))
+    port = taken.getsockname()[1]
+    try:
+        with pytest.raises(ConfigError, match=f"cannot listen on 127.0.0.1:{port}"):
+            listen_socket("127.0.0.1", port)
+    finally:
+        taken.close()
+
+
+def test_free_port_is_bound_and_listening():
+    import socket
+
+    from tg_mcp.http import listen_socket
+
+    sock = listen_socket("127.0.0.1", 0)
+    try:
+        port = sock.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+    finally:
+        sock.close()

@@ -16,6 +16,7 @@ import tempfile
 from typing import Any
 
 from .config import Config
+from .guard import private_dir
 from .store import Store
 
 
@@ -52,8 +53,7 @@ class Transcriber:
         problem = engine_problem()
         if problem:
             raise TranscribeError(problem)
-        self.cfg.tmp_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.cfg.tmp_dir, 0o700)
+        private_dir(self.cfg.tmp_dir)
         async with self._lock:  # one model run at a time; it uses the whole GPU
             with tempfile.TemporaryDirectory(dir=self.cfg.tmp_dir) as tmp:
                 path = await client.download_media(message, file=os.path.join(tmp, "audio"))

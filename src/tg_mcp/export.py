@@ -19,6 +19,7 @@ from typing import Any
 from telethon import utils
 from telethon.tl import types
 
+from .guard import private_dir
 from .serialize import display_name, iso, media_brief, reply_to_id
 from .store import utcnow
 
@@ -44,8 +45,7 @@ class ExportJob:
 
 
 def new_job(export_dir: Path, since: datetime, until: datetime | None) -> ExportJob:
-    export_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(export_dir, 0o700)
+    private_dir(export_dir)
     job_id = secrets.token_hex(4)
     stamp = f"{since:%Y%m%d}-{(until or datetime.now(since.tzinfo)):%Y%m%d}"
     path = export_dir / f"my_messages_{stamp}_{job_id}.jsonl"

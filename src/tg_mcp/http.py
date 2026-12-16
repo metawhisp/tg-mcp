@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import socket
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -18,6 +19,18 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from .config import Config, ConfigError
 
 MIN_TOKEN_LEN = 24
+
+
+def listen_socket(host: str, port: int) -> socket.socket:
+    """Bind and listen before anything else starts, so a busy port fails fast and clearly."""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        return socket.create_server((host, port), family=family)
+    except OSError as exc:
+        raise ConfigError(
+            f"cannot listen on {host}:{port}: {exc.strerror or exc}. Another program may be using the port; "
+            "pick another with --port or [http] port in config.toml"
+        ) from None
 
 
 class BearerAuth:

@@ -38,6 +38,19 @@ def setup_logging(verbose: bool) -> None:
 
 
 async def serve(cfg: Config, transport: str) -> int:
+    from .http import listen_socket
+
+    if transport == "http" and not cfg.http_token:
+        raise ConfigError("HTTP transport needs TG_MCP_HTTP_TOKEN; create one with `tg-mcp token`")
+    sock = listen_socket(cfg.http_host, cfg.http_port) if transport == "http" else None
+    try:
+        return await _serve(cfg, transport, sock)
+    finally:
+        if sock is not None:
+            sock.close()
+
+
+async def _serve(cfg: Config, transport: str, sock) -> int:
     import uvicorn
 
     from .http import build_http_app
@@ -45,8 +58,6 @@ async def serve(cfg: Config, transport: str) -> int:
     from .store import Store
     from .telegram import Telegram
 
-    if transport == "http" and not cfg.http_token:
-        raise ConfigError("HTTP transport needs TG_MCP_HTTP_TOKEN; create one with `tg-mcp token`")
     ensure_home(cfg.home)
     lock = SessionLock(cfg.lock_path)
     lock.acquire()
@@ -63,7 +74,7 @@ async def serve(cfg: Config, transport: str) -> int:
             uv = uvicorn.Server(
                 uvicorn.Config(asgi, host=cfg.http_host, port=cfg.http_port, log_level="warning", lifespan="on")
             )
-            runner = asyncio.create_task(uv.serve())
+            runner = asyncio.create_task(uv.serve(sockets=[sock]))
             log.info("serving MCP over HTTP at http://%s:%s/mcp", cfg.http_host, cfg.http_port)
         else:
             runner = asyncio.create_task(server.run_stdio_async())
