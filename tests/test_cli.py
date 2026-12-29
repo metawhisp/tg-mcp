@@ -224,3 +224,52 @@ def test_launchd_exists_only_on_macos(home, monkeypatch):
     monkeypatch.setattr(cli.sys, "platform", "linux")
     with pytest.raises(ConfigError, match="macOS"):
         cli.launchd(replace(load_config(home)), "label", False)
+
+
+@pytest.mark.parametrize("busy", [False, True])
+async def test_a_stop_signal_ends_the_http_server_cleanly(home, monkeypatch, busy):
+    """Also while a client is in the middle of a long call."""
+    import os
+    import signal
+    import socket
+
+    import httpx
+
+    import tg_mcp.http
+    import tg_mcp.telegram
+
+    stopped = []
+
+    class Telegram:
+        def __init__(self, cfg, store):
+            self.client = SimpleNamespace(disconnected=asyncio.get_running_loop().create_future())
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            stopped.append(True)
+
+    entered = asyncio.Event()
+
+    async def endless(scope, receive, send):
+        if scope["type"] == "http":
+            entered.set()
+            await asyncio.sleep(3600)
+
+    monkeypatch.setattr(tg_mcp.telegram, "Telegram", Telegram)
+    monkeypatch.setattr(tg_mcp.http, "build_http_app", lambda server, cfg: endless)
+    monkeypatch.setattr(cli, "SHUTDOWN_GRACE_S", 0.2)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    cfg = replace(load_config(home), http_token="t" * 40, http_port=port)
+    server = asyncio.create_task(cli.serve(cfg, "http"))
+    await asyncio.sleep(0.3)
+    if busy:
+        call = asyncio.create_task(httpx.AsyncClient(timeout=None).get(f"http://127.0.0.1:{port}/mcp"))
+        await entered.wait()
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert await asyncio.wait_for(server, 5) == 0 and stopped == [True]
+    if busy:
+        await asyncio.gather(call, return_exceptions=True)

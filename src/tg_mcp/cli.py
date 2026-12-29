@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+import uvicorn
 from telethon import errors
 
 from . import __version__
@@ -34,6 +35,8 @@ from .store import Store
 from .telegram import NotAuthorized, SessionBusy, SessionLock, claim_home, make_client
 
 log = logging.getLogger("tg_mcp")
+
+SHUTDOWN_GRACE_S = 5  # for calls still running when the server is told to stop; launchd kills after 20
 
 
 def setup_logging(verbose: bool) -> None:
@@ -64,9 +67,15 @@ async def serve(cfg: Config, transport: str) -> int:
             sock.close()
 
 
-async def _serve(cfg: Config, transport: str, sock) -> int:
-    import uvicorn
+class _HttpServer(uvicorn.Server):
+    """uvicorn raises a stop signal again once it is done, which kills the process before the
+    Telegram connection and the exports are closed. Signals are handled in _serve instead."""
 
+    def capture_signals(self):
+        return contextlib.nullcontext()
+
+
+async def _serve(cfg: Config, transport: str, sock) -> int:
     from .http import build_http_app
     from .server import App, build_server
     from .telegram import Telegram
@@ -82,29 +91,34 @@ async def _serve(cfg: Config, transport: str, sock) -> int:
         app = App(cfg, store, tg, transport)
         await tg.start()
         server = build_server(app)
-        uv: uvicorn.Server | None = None
         if transport == "http":
-            asgi = build_http_app(server, cfg)
-            uv = uvicorn.Server(
-                uvicorn.Config(asgi, host=cfg.http_host, port=cfg.http_port, log_level="warning", lifespan="on")
+            uv = _HttpServer(
+                uvicorn.Config(
+                    build_http_app(server, cfg),
+                    host=cfg.http_host,
+                    port=cfg.http_port,
+                    log_level="warning",
+                    lifespan="on",
+                    timeout_graceful_shutdown=SHUTDOWN_GRACE_S,
+                )
             )
             runner = asyncio.create_task(uv.serve(sockets=[sock]))
             log.info("serving MCP over HTTP at http://%s:%s/mcp", cfg.http_host, cfg.http_port)
+
+            def stop() -> None:
+                uv.should_exit = True
         else:
             runner = asyncio.create_task(server.run_stdio_async())
-            loop = asyncio.get_running_loop()
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                with contextlib.suppress(NotImplementedError):
-                    loop.add_signal_handler(sig, runner.cancel)
+            stop = runner.cancel
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop)
         lost = asyncio.ensure_future(tg.client.disconnected)
         done, _ = await asyncio.wait({runner, lost}, return_when=asyncio.FIRST_COMPLETED)
         if lost in done and not runner.done():
             log.error("Telegram connection is gone for good; exiting so the supervisor can restart")
             exit_code = 1
-            if uv is not None:
-                uv.should_exit = True
-            else:
-                runner.cancel()
+            stop()
         with contextlib.suppress(asyncio.CancelledError):
             await runner
         lost.cancel()
