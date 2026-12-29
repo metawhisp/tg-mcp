@@ -21,7 +21,7 @@ import time
 from datetime import UTC, datetime
 from typing import Any
 
-from telethon import TelegramClient, events, utils
+from telethon import TelegramClient, errors, events, functions, utils
 from telethon.tl import types
 
 from . import __version__
@@ -36,7 +36,10 @@ TYPING_FRESH_S = 6.0
 ENTITY_TTL_S = 600.0
 DIALOGS_TTL_S = 300.0
 SELF_REFS = {"me", "self", "saved", "saved messages"}
-_PRIVATE_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)*/?$")
+_LINK = r"(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/"
+_PRIVATE_LINK = re.compile(rf"{_LINK}c/(\d+)(?:[/?#].*)?$", re.IGNORECASE)
+_INVITE_LINK = re.compile(rf"{_LINK}(?:\+|joinchat/)([\w-]+)/?$", re.IGNORECASE)
+_PUBLIC_LINK = re.compile(rf"{_LINK}(?:s/)?(\w+)(?:[/?#].*)?$", re.IGNORECASE)
 
 
 class SessionBusy(Exception):
@@ -237,7 +240,8 @@ class Telegram:
         """Chat reference -> Telethon entity.
 
         Accepts a marked chat id (int or digits), "me", "@username", a bare
-        username, or a t.me link (including t.me/c/<id>/... private links).
+        username, or a t.me link: to a chat, to a message in it (public or
+        t.me/c/<id>/...), or an invite link of a group the account is in.
         Titles are not accepted here; use find_chat for those.
         """
         if isinstance(ref, str):
@@ -250,13 +254,7 @@ class Telegram:
             elif re.fullmatch(r"-?\d+", raw):
                 ref = int(raw)
             else:
-                try:
-                    # get_input_entity checks the session's username cache before
-                    # spending a (strictly rate-limited) ResolveUsername call.
-                    peer = await self.client.get_input_entity(raw)
-                    entity = await self.client.get_entity(peer)
-                except (ValueError, TypeError) as exc:
-                    raise ChatNotFound(f"no chat for {raw!r}: {exc}") from None
+                entity = await self._by_link_or_username(raw)
                 self._entities[utils.get_peer_id(entity)] = (time.monotonic(), entity)
                 return entity
         if isinstance(ref, int):
@@ -278,6 +276,36 @@ class Telegram:
             self._entities[ref] = (time.monotonic(), entity)
             return entity
         raise ChatNotFound(f"unsupported chat reference: {ref!r}")
+
+    async def _by_link_or_username(self, raw: str) -> Any:
+        invite = _INVITE_LINK.match(raw)
+        if invite:
+            answer = await self.client(functions.messages.CheckChatInviteRequest(hash=invite.group(1)))
+            if isinstance(answer, types.ChatInviteAlready):
+                return answer.chat
+            raise ChatNotFound("the account is not a member of the group behind this invite link")
+        link = _PUBLIC_LINK.match(raw)
+        username, _ = utils.parse_username(link.group(1) if link else raw)
+        if not username:
+            raise ChatNotFound(f"{raw!r} is not an id, @username or t.me link; use find_chat to look up a title")
+        # The session cache comes first: ResolveUsername is strictly rate-limited. But when Telethon
+        # knows no such username it falls back to display names, which anybody can set to anything,
+        # so an entity counts only if it really has this username.
+        try:
+            entity = await self.client.get_entity(await self.client.get_input_entity(username))
+        except (ValueError, TypeError):
+            entity = None
+        if entity is not None and username in (u.lower() for u in usernames(entity)):
+            return entity
+        try:
+            found = await self.client(functions.contacts.ResolveUsernameRequest(username))
+        except errors.UsernameNotOccupiedError:
+            raise ChatNotFound(f"nobody uses the username @{username}") from None
+        peer_id = utils.get_peer_id(found.peer)
+        for entity in (*found.users, *found.chats):
+            if utils.get_peer_id(entity) == peer_id:
+                return entity
+        raise ChatNotFound(f"no chat for @{username}")
 
     async def resolve_id(self, ref: Any) -> int:
         return utils.get_peer_id(await self.resolve(ref))
