@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -8,12 +7,12 @@ from conftest import OTHER_ID, make_user
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors, functions
 from telethon.tl import types
-from test_server import make_app, payload
+from test_server import journal, make_app, payload
 
 from tg_mcp.config import Access, ConfigError, load_config
 from tg_mcp.server import build_server
 
-GROUP_TOOLS = {"create_group", "add_members", "create_invite_link"}
+GROUP_TOOLS = {"create_group", "add_members", "create_invite_link", "set_admin"}
 NEW_ID, NEW_CHAT = 900, -1000000000900
 SHY_ID, LATE_ID = 2001, 2002
 
@@ -49,10 +48,6 @@ def group_app(tmp_path, send_to=("me",), groups=True, level=Access.SEND):
 
 def requests(tg, kind):
     return [r for r in tg.client.requests if isinstance(r, kind)]
-
-
-def journal(app):
-    return [json.loads(line) for line in app.cfg.audit_path.read_text().splitlines()]
 
 
 def test_groups_are_off_by_default_and_read_from_config(tmp_path):
@@ -138,7 +133,7 @@ async def test_add_members_refuses_other_groups(tmp_path):
     tg.by_ref["@foreign"] = supergroup(5)
     with pytest.raises(ToolError, match=r"not in access\.send_to"):
         await build_server(app).call_tool("add_members", {"chat": "@foreign", "members": ["@friend"]})
-    assert tg.client.requests == [] and journal(app)[-1]["denied"]
+    assert tg.client.requests == [] and journal(app)[-1]["refused"]
 
 
 async def test_add_members_refuses_a_private_chat(tmp_path):
@@ -227,10 +222,68 @@ async def test_a_lost_connection_while_inviting_still_reports_the_new_group(tmp_
     assert [e["tool"] for e in journal(app)] == ["create_group", "add_members"]
 
 
-async def test_members_are_not_added_to_a_broadcast_channel(tmp_path):
+def channel(channel_id=901):
+    return types.Channel(
+        id=channel_id, title="News", photo=types.ChatPhotoEmpty(), date=None, broadcast=True, access_hash=1
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("add_members", {"members": ["@friend"]}),
+        ("create_invite_link", {}),
+        ("set_admin", {"user": "@friend", "rights": ["pin_messages"]}),
+    ],
+)
+async def test_group_tools_leave_broadcast_channels_alone(tmp_path, tool, args):
     app, tg, _ = group_app(tmp_path, send_to=("me", "-1000000000901"))
-    news = types.Channel(id=901, title="News", photo=types.ChatPhotoEmpty(), date=None, broadcast=True, access_hash=1)
-    tg.by_ref[-1000000000901] = news
+    tg.by_ref[-1000000000901] = channel()
     with pytest.raises(ToolError, match="not a group"):
-        await build_server(app).call_tool("add_members", {"chat": -1000000000901, "members": ["@friend"]})
-    assert requests(tg, Invite) == []
+        await build_server(app).call_tool(tool, {"chat": -1000000000901, **args})
+    assert tg.client.requests == []
+
+
+EditAdmin = functions.channels.EditAdminRequest
+
+
+async def make_group(app):
+    return payload(await build_server(app).call_tool("create_group", {"title": "Trip"}))["chat_id"]
+
+
+async def test_set_admin_gives_exactly_the_named_rights(tmp_path):
+    app, tg, _ = group_app(tmp_path)
+    chat = await make_group(app)
+    args = {"chat": chat, "user": "@friend", "rights": ["pin_messages", "delete_messages"], "title": "helper"}
+    out = payload(await build_server(app).call_tool("set_admin", args))
+    assert out["user_id"] == OTHER_ID and out["rights"] == ["delete_messages", "pin_messages"]
+    (req,) = requests(tg, EditAdmin)
+    given = {k for k, v in req.admin_rights.to_dict().items() if v is True}
+    assert given == {"pin_messages", "delete_messages"} and req.rank == "helper"
+
+
+async def test_set_admin_with_no_rights_makes_an_ordinary_member(tmp_path):
+    app, tg, _ = group_app(tmp_path)
+    chat = await make_group(app)
+    await build_server(app).call_tool("set_admin", {"chat": chat, "user": "@friend", "rights": []})
+    (req,) = requests(tg, EditAdmin)
+    assert not any(v is True for v in req.admin_rights.to_dict().values())
+
+
+@pytest.mark.parametrize("right", ["add_admins", "anonymous", "everything"])
+async def test_set_admin_cannot_hand_over_control(tmp_path, right):
+    app, tg, _ = group_app(tmp_path)
+    chat = await make_group(app)
+    with pytest.raises(ToolError):
+        await build_server(app).call_tool("set_admin", {"chat": chat, "user": "@friend", "rights": [right]})
+    assert requests(tg, EditAdmin) == []
+
+
+async def test_set_admin_needs_a_group_the_owner_allowed(tmp_path):
+    app, tg, _ = group_app(tmp_path)
+    tg.by_ref[-1000000000902] = supergroup(channel_id=902)
+    with pytest.raises(ToolError, match="send_to"):
+        await build_server(app).call_tool(
+            "set_admin", {"chat": -1000000000902, "user": "@friend", "rights": ["pin_messages"]}
+        )
+    assert tg.client.requests == []

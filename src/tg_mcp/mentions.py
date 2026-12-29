@@ -1,7 +1,7 @@
 """What counts as the owner being tagged.
 
-A tag is a group or supergroup message, written by another human, that
-carries a mention entity pointing at the owner:
+A tag is a group or supergroup message, written by somebody else who is not a
+bot, that carries a mention entity pointing at the owner:
 
 * ``MessageEntityMention`` whose text is ``@`` + one of the owner's usernames;
 * ``MessageEntityMentionName`` (a "text mention") with the owner's user id.
@@ -43,7 +43,10 @@ def is_group_message(message: Any) -> bool:
 
 
 def tag_reason(message: Any, owner: Owner, sender: Any) -> str | None:
-    """Return "username" or "text_mention" when the message tags the owner, else None."""
+    """Return "username" or "text_mention" when the message tags the owner, else None.
+
+    ``sender`` may be None when it is unknown; then only a bot can slip through.
+    """
     if not isinstance(message, types.Message):
         return None
     if message.out or not is_group_message(message):

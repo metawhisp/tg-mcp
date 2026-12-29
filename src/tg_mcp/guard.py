@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import re
+import secrets
 import threading
 import unicodedata
 from pathlib import Path
 from typing import Any
 
-from .store import utcnow
+from telethon import errors
+
+from .store import Store, utcnow
+from .telegram import ChatNotFound
+
+log = logging.getLogger("tg_mcp.guard")
 
 
 class Denied(Exception):
@@ -18,44 +26,105 @@ class Denied(Exception):
 
 
 class AuditLog:
-    """Append-only JSONL journal of every write attempt (mode 600)."""
+    """Append-only JSONL journal of every write attempt (mode 600).
+
+    A write to Telegram takes two lines with the same ``op``: one with ``"ok": null`` and
+    what is about to happen, before it happens, and one with the outcome. A lone first line
+    means the server stopped half way and the outcome is unknown. A refusal is one line.
+    """
 
     def __init__(self, path: Path):
         self.path = path
         self._lock = threading.Lock()
 
-    def write(self, tool: str, *, ok: bool, chat_id: int | None = None, **fields: Any) -> None:
-        record = {"ts": utcnow(), "tool": tool, "ok": ok, "chat_id": chat_id, **fields}
+    def write(self, tool: str, *, ok: bool | None, **fields: Any) -> None:
+        record = {"ts": utcnow(), "tool": tool, "ok": ok, **fields}
         line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(line)
+
+    def refused(self, tool: str, exc: Exception, **fields: Any) -> None:
+        """Journal a call that was turned down before anything was sent to Telegram."""
+        self.write(tool, ok=False, refused=str(exc), **fields)
+        exc.journaled = True
+
+    def attempt(self, tool: str, **fields: Any) -> Attempt:
+        return Attempt(self, tool, fields)
+
+
+class Attempt:
+    """One write to Telegram: ``with log.attempt(...) as attempt: ...; attempt.done(...)``.
+
+    If the first line cannot be written, the body never runs. If the last one cannot, that is
+    logged and not raised: the write has happened, and an error would invite a second one.
+    """
+
+    def __init__(self, log: AuditLog, tool: str, fields: dict[str, Any]):
+        self._log, self._tool, self._fields = log, tool, fields
+        self._op = secrets.token_hex(4)
+        self._finished = False
+
+    def __enter__(self) -> Attempt:
+        self._log.write(self._tool, ok=None, op=self._op, **self._fields)
+        return self
+
+    def done(self, **fields: Any) -> None:
+        self._finish(True, fields)
+
+    def __exit__(self, _type: Any, exc: BaseException | None, _tb: Any) -> None:
+        if exc is None or self._finished:
+            return
+        if isinstance(exc, asyncio.CancelledError):  # the client gave up or the server is stopping
+            error = "cancelled; outcome unknown"
+        else:
+            error = f"{type(exc).__name__}: {exc}"
+        self._finish(False, {"error": error})
+        exc.journaled = True
+
+    def _finish(self, ok: bool, fields: dict[str, Any]) -> None:
+        self._finished = True
+        try:
+            self._log.write(self._tool, ok=ok, op=self._op, chat_id=self._fields.get("chat_id"), **fields)
+        except OSError:
+            log.exception("journal: the outcome of %s (op %s, ok=%s) was not recorded", self._tool, self._op, ok)
 
 
 class SendList:
     """Which chats send-level tools may write to.
 
-    Entries are resolved to chat ids lazily through ``resolve`` (an async
-    callable from a reference string to a marked chat id) and cached.
+    A username is resolved once, through ``resolve`` (an async callable from a reference to a
+    marked chat id), and the id is kept in the state database: usernames change hands, and the
+    next owner of one must not inherit the permission.
     """
 
-    def __init__(self, entries: tuple[str, ...]):
+    def __init__(self, entries: tuple[str, ...], store: Store):
         self.entries = entries
         self.any = "*" in entries
-        self._resolved: dict[str, int] = {}
+        self.store = store
+        store.keep_pins(entries)
 
     async def allows(self, chat_id: int, resolve) -> bool:
         if self.any:
             return True
-        for entry in self.entries:
-            if entry not in self._resolved:
-                try:
-                    self._resolved[entry] = await resolve(entry)
-                except Exception:  # unresolvable now: allows nothing, retried next call
-                    continue
-        return chat_id in self._resolved.values()
+        names = [e for e in self.entries if not re.fullmatch(r"-?\d+", e)]
+        if str(chat_id) in self.entries or any(self.store.pinned(e) == chat_id for e in names):
+            return True
+        for entry in names:
+            if self.store.pinned(entry) is not None:
+                continue
+            try:
+                found = await resolve(entry)
+            except errors.FloodWaitError:
+                raise  # "wait" is not "no"
+            except (ChatNotFound, errors.RPCError) as exc:  # allows nothing now; retried next call
+                log.warning("access.send_to: %s cannot be looked up: %s", entry, exc)
+                continue
+            self.store.pin(entry, found)
+            if found == chat_id:
+                return True
+        return False
 
 
 _UNSAFE = re.compile(r"[^\w.\- ()\[\]]+", re.UNICODE)

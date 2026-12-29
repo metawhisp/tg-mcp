@@ -6,17 +6,20 @@ from types import SimpleNamespace
 from tg_mcp.replies import wait_for_reply
 
 
-def msg(mid: int, sender: int = 7, out: bool = False):
-    return SimpleNamespace(id=mid, sender_id=sender, out=out)
+def msg(mid: int, sender: int = 7, out: bool = False, text: str = "", edited: int | None = None):
+    return SimpleNamespace(id=mid, sender_id=sender, out=out, message=text, edit_date=edited)
 
 
 def accept_from(uid):
     return lambda m: m.sender_id == uid
 
 
-async def run(queue, existing=(), after_id=100, timeout=2.0, settle=0.5, typing=lambda: False, uid=7):
+async def run(
+    queue, existing=(), after_id=100, timeout=2.0, settle=0.5, typing=lambda: False, uid=7, partial=False, delay=0.0
+):
     async def fetch():
-        return list(existing)
+        await asyncio.sleep(delay)
+        return list(existing), partial
 
     return await wait_for_reply(
         after_id=after_id,
@@ -93,3 +96,37 @@ async def test_typing_extends_the_settle_window():
     res = await run(q, existing=[msg(101)], settle=0.4, typing=lambda: typing["on"])
     await task
     assert [m.id for m in res.messages] == [101, 102]
+
+
+async def test_a_reply_that_came_during_a_slow_history_request_is_not_lost():
+    q: asyncio.Queue = asyncio.Queue()
+    q.put_nowait(msg(101))
+    res = await run(q, timeout=0.1, delay=0.3)
+    assert [m.id for m in res.messages] == [101] and not res.timed_out
+
+
+async def test_an_edit_while_waiting_replaces_the_text():
+    q: asyncio.Queue = asyncio.Queue()
+    q.put_nowait(msg(101, text="yes"))
+    q.put_nowait(msg(101, text="no", edited=5))
+    res = await run(q)
+    assert [m.message for m in res.messages] == ["no"]
+
+
+async def test_an_older_version_never_replaces_a_newer_one():
+    q: asyncio.Queue = asyncio.Queue()
+    q.put_nowait(msg(101, text="yes"))
+    res = await run(q, existing=[msg(101, text="no", edited=5)])
+    assert [m.message for m in res.messages] == ["no"]
+
+
+async def test_an_unfinished_scan_returns_at_once_and_says_where_to_go_on():
+    res = await run(asyncio.Queue(), existing=[msg(101), msg(102, sender=8)], partial=True, timeout=60)
+    assert [m.id for m in res.messages] == [101]
+    assert res.more and res.next_after_id == 102 and not res.timed_out
+
+
+async def test_the_cursor_moves_to_the_last_returned_message():
+    res = await run(asyncio.Queue(), existing=[msg(101), msg(105)])
+    assert res.next_after_id == 105 and not res.more
+    assert (await run(asyncio.Queue(), timeout=0.1)).next_after_id == 100

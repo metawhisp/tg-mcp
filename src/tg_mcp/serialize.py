@@ -13,6 +13,15 @@ from typing import Any
 from telethon import helpers, utils
 from telethon.tl import types
 
+# Telegram's own accounts. They send login codes, and whoever reads one can take the account over.
+SERVICE_ACCOUNTS = frozenset({777000, 42777})
+HIDDEN = "[hidden: messages from Telegram itself can contain a login code; read them in a Telegram app]"
+
+
+def has_login_codes(message: Any) -> bool:
+    """Whether the message comes from the chat where Telegram sends login codes."""
+    return getattr(message.peer_id, "user_id", None) in SERVICE_ACCOUNTS
+
 
 def iso(dt: datetime | None) -> str | None:
     if dt is None:
@@ -189,6 +198,9 @@ def message_dict(message: Any, *, is_forum: bool = False, chat: dict[str, Any] |
         return out
     out["sender"] = sender_brief(message)
     out["out"] = bool(message.out)
+    if has_login_codes(message):
+        out["text"] = HIDDEN
+        return out
     out["text"] = message.message or ""
     out["reply_to"] = reply_to_id(message)
     tid = topic_id(message, is_forum)

@@ -9,12 +9,11 @@ import contextlib
 import functools
 import json
 import logging
-import os
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -28,10 +27,11 @@ from .config import Access, Config
 from .digest import unread_digest as build_digest
 from .export import ExportJob, new_job, run_export
 from .guard import AuditLog, Denied, SendList, inside, not_secret, safe_filename, unique_path
-from .media import MediaError, fetch_view, stop_after
+from .media import MediaError, download, fetch_view
 from .mentions import tag_reason
 from .replies import wait_for_reply as wait_reply_core
-from .serialize import chat_brief, display_name, iso, message_dict, usernames
+from .serialize import chat_brief, display_name, has_login_codes, iso, message_dict, usernames
+from .serialize import topic_id as topic_of
 from .store import Store
 from .style import profile as style_profile_of
 from .telegram import SELF_REFS, ChatNotFound, Telegram
@@ -44,6 +44,10 @@ MAX_CAPTION = 1024
 MAX_GROUP_TITLE = 128
 MAX_GROUP_ABOUT = 255
 MAX_INVITES = 20  # per call; mass invitations get the account limited by Telegram
+MAX_ANSWER = 40_000  # characters of messages in one answer; clients cut or refuse much longer ones
+MAX_SCAN = 1000  # messages of history one wait_for_reply call reads
+KEEP_EXPORTS = 20  # finished exports remembered for status
+SCHEDULE_LEAD = timedelta(seconds=15)  # closer than about 10 s Telegram sends at once
 
 Chat = Annotated[
     str | int,
@@ -56,6 +60,10 @@ Members = Annotated[
     list[str | int],
     Field(max_length=MAX_INVITES, description='People to add: "@username" or numeric user id'),
 ]
+ChatType = Literal["user", "bot", "group", "supergroup", "forum", "channel"]
+AdminRight = Literal[
+    "change_info", "delete_messages", "ban_users", "invite_users", "pin_messages", "manage_call", "manage_topics"
+]
 TopicId = Annotated[int | None, Field(description="Forum topic id (see list_topics); omit outside forums")]
 
 NEEDS_LINK = "their privacy settings do not let you add them; give them an invite link (create_invite_link)"
@@ -63,6 +71,7 @@ NEEDS_LINK = "their privacy settings do not let you add them; give them an invit
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 LOCAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+# Also for tools that replace something the owner had there: a draft, a reaction, somebody's rights.
 DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
 
@@ -75,19 +84,36 @@ class App:
         self.tg = tg
         self.transport = transport
         self.audit = AuditLog(cfg.audit_path)
-        self.send_list = SendList(cfg.send_to)
+        self.send_list = SendList(cfg.send_to, store)
         self.transcriber = Transcriber(cfg, store)
         self.exports: dict[str, ExportJob] = {}
-        self._export_tasks: set[asyncio.Task] = set()
+        self.export_tasks: set[asyncio.Task] = set()
 
     @property
     def client(self):
         return self.tg.client
 
+    async def close(self) -> None:
+        """Stop background work before the Telegram connection goes away."""
+        for task in self.export_tasks:
+            task.cancel()
+        await asyncio.gather(*self.export_tasks, return_exceptions=True)
+        self.transcriber.close()
+
 
 def reply(data: Any) -> CallToolResult:
     text = json.dumps(data, ensure_ascii=False, default=str)
     return CallToolResult(content=[TextContent(type="text", text=text)])
+
+
+def fit(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The leading items that together fit into one answer; at least one."""
+    size = 0
+    for n, item in enumerate(items):
+        size += len(json.dumps(item, ensure_ascii=False, default=str))
+        if n and size > MAX_ANSWER:
+            return items[:n]
+    return items
 
 
 def tool_errors(fn: Callable) -> Callable:
@@ -105,17 +131,21 @@ def tool_errors(fn: Callable) -> Callable:
             raise ToolError(f"Telegram rate limit: retry in {exc.seconds} s") from None
         except errors.RPCError as exc:
             raise ToolError(f"Telegram refused: {type(exc).__name__} ({exc.message})") from None
+        except OSError as exc:  # no connection, no disk space, no permission
+            raise ToolError(f"{type(exc).__name__}: {exc}") from None
 
     return wrapper
 
 
-def _parse_when(value: str, name: str) -> datetime:
+def _parse_when(value: str, name: str, *, need_zone: bool = False) -> datetime:
     try:
         dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
         raise ValueError(
             f"{name} must be an ISO date or datetime, e.g. 2026-12-01 or 2026-12-01T18:30:00+03:00"
         ) from None
+    if need_zone and dt.tzinfo is None:
+        raise ValueError(f"{name} needs a time zone, e.g. 2026-12-01T18:30:00+03:00; ask the owner if unsure")
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
@@ -134,10 +164,25 @@ def build_server(app: App) -> MCPServer:
     def add(annotations: ToolAnnotations, level: Access = Access.READ, *, enabled: bool = True):
         def decorator(fn: Callable) -> Callable:
             if enabled and cfg.access >= level:
-                server.add_tool(tool_errors(fn), annotations=annotations)
+                tool = fn if level == Access.READ else journal_refusals(fn)
+                server.add_tool(tool_errors(tool), annotations=annotations)
             return fn
 
         return decorator
+
+    def journal_refusals(fn: Callable) -> Callable:
+        """A write tool call that failed before it reached Telegram leaves a line in the journal too."""
+
+        @functools.wraps(fn)
+        async def wrapper(**kwargs):
+            try:
+                return await fn(**kwargs)
+            except Exception as exc:
+                if not getattr(exc, "journaled", False):
+                    app.audit.refused(fn.__name__, exc, **kwargs)
+                raise
+
+        return wrapper
 
     async def forum_of(entity: Any) -> bool:
         return bool(getattr(entity, "forum", False))
@@ -151,6 +196,16 @@ def build_server(app: App) -> MCPServer:
         if tag_reason(m, tg.owner, getattr(m, "sender", None)):
             item["tags_owner"] = True
         return item
+
+    async def media_of(chat: Any, message_id: int) -> tuple[int, Any]:
+        """The chat id and the message whose media a tool is about to fetch."""
+        entity = await tg.resolve(chat)
+        msg = await app.client.get_messages(entity, ids=message_id)
+        if msg is None:
+            raise ValueError("message not found")
+        if has_login_codes(msg):
+            raise Denied("messages from Telegram itself can contain a login code and are not shown")
+        return utils.get_peer_id(entity), msg
 
     # ------------------------------------------------------------------ reading
 
@@ -191,19 +246,46 @@ def build_server(app: App) -> MCPServer:
                 continue
             scored.append((score, -(d.date.timestamp() if d.date else 0), d))
         scored.sort(key=lambda x: (x[0], x[1]))
-        results = [
-            {
-                **chat_brief(d.entity, me_id()),
-                "unread": d.unread_count,
-                "last_message_at": iso(d.date),
-                "archived": bool(d.archived),
-            }
-            for _, _, d in scored[:limit]
-        ]
+        results = [dialog_brief(d) for _, _, d in scored[:limit]]
         if not results and len(q) >= 4 and q.replace("_", "").isalnum() and q.isascii():
             with contextlib.suppress(ChatNotFound):
                 results = [chat_brief(await tg.resolve("@" + q), me_id())]
         return reply({"results": results})
+
+    @add(READ)
+    async def list_chats(
+        types: Annotated[list[ChatType] | None, Field(description="Only chats of these types; default all")] = None,
+        active_since: Annotated[
+            str | None, Field(description="Only chats with a message since this ISO date/datetime (UTC if no offset)")
+        ] = None,
+        unread_only: bool = False,
+        limit: Annotated[int, Field(ge=1, le=200)] = 50,
+        offset: Annotated[int, Field(ge=0, description="Skip this many; pass next_offset to go on")] = 0,
+    ) -> CallToolResult:
+        """The account's chats, the most recently active first, archived included. Use it to walk
+        through every channel or group, e.g. all channels that posted today."""
+        since = _parse_when(active_since, "active_since") if active_since else None
+        found = [
+            d
+            for d in await tg.dialogs()
+            if (not types or tg.chat_type(d.entity) in types)
+            and (since is None or (d.date is not None and d.date >= since))
+            and (not unread_only or d.unread_count)
+        ]
+        found.sort(key=lambda d: d.date.timestamp() if d.date else 0, reverse=True)
+        page = found[offset : offset + limit]
+        out: dict[str, Any] = {"chats": [dialog_brief(d) for d in page], "total": len(found)}
+        if offset + len(page) < len(found):
+            out["next_offset"] = offset + len(page)
+        return reply(out)
+
+    def dialog_brief(d: Any) -> dict[str, Any]:
+        return {
+            **chat_brief(d.entity, me_id()),
+            "unread": d.unread_count,
+            "last_message_at": iso(d.date),
+            "archived": bool(d.archived),
+        }
 
     @add(READ)
     async def get_chat(chat: Chat) -> CallToolResult:
@@ -253,7 +335,7 @@ def build_server(app: App) -> MCPServer:
     async def read_messages(
         chat: Chat,
         mode: Annotated[
-            str,
+            Literal["latest", "before", "after", "around"],
             Field(
                 description="latest: newest messages; before: older than message_id; "
                 "after: newer than message_id; around: context centred on message_id (included)"
@@ -265,33 +347,44 @@ def build_server(app: App) -> MCPServer:
     ) -> CallToolResult:
         """Read messages, oldest first. Each has id, sender, text, out (sent by the owner),
         reply_to, topic_id, links, mentions, media, forward info, and tags_owner when the message
-        is a real @-tag of the owner. Does not mark anything read."""
+        is a real @-tag of the owner. Does not mark anything read. When the messages do not fit
+        into one answer, left_out says how many are missing and continue_with how to get them."""
         entity = await tg.resolve(chat)
         forum = await forum_of(entity)
         get = functools.partial(app.client.get_messages, entity, reply_to=topic_id)
+        if mode != "latest" and message_id is None:
+            raise ValueError(f"mode={mode} needs message_id")
         if mode == "latest":
             msgs = await get(limit=limit)
-        elif mode in ("before", "after", "around"):
-            if message_id is None:
-                raise ValueError(f"mode={mode} needs message_id")
-            if mode == "before":
-                msgs = await get(limit=limit, offset_id=message_id)
-            elif mode == "after":
-                msgs = await get(limit=limit, offset_id=message_id, reverse=True)
-            else:
-                newer_n = limit // 2
-                older = await get(limit=limit - newer_n, offset_id=message_id + 1)  # includes the anchor
-                newer = await get(limit=newer_n, offset_id=message_id, reverse=True) if newer_n else []
-                msgs = list(older) + list(newer)
+        elif mode == "before":
+            msgs = await get(limit=limit, offset_id=message_id)
+        elif mode == "after":
+            msgs = await get(limit=limit, offset_id=message_id, reverse=True)
         else:
-            raise ValueError("mode must be latest, before, after or around")
-        items = sorted({m.id: m for m in msgs if m is not None}.values(), key=lambda m: m.id)
-        return reply(
-            {
-                "chat": chat_brief(entity, me_id()),
-                "messages": [as_dict(m, forum) for m in items],
-            }
-        )
+            newer_n = limit // 2
+            older = await get(limit=limit - newer_n, offset_id=message_id + 1)  # includes the anchor
+            newer = await get(limit=newer_n, offset_id=message_id, reverse=True) if newer_n else []
+            msgs = list(older) + list(newer)
+        items = [as_dict(m, forum) for m in sorted({m.id: m for m in msgs if m}.values(), key=lambda m: m.id)]
+
+        # What matters most goes in first: the newest, the next after the anchor, or the closest to it.
+        if mode == "around":
+            anchor = sum(i["id"] <= message_id for i in items) - 1
+            ranked = [i for _, i in sorted(enumerate(items), key=lambda pair: abs(pair[0] - anchor))]
+        else:
+            ranked = items if mode == "after" else items[::-1]
+        kept = sorted(fit(ranked), key=lambda i: i["id"])
+        out: dict[str, Any] = {"chat": chat_brief(entity, me_id()), "messages": kept}
+        if len(kept) < len(items):
+            older_part, newer_part = (
+                f'mode="before", message_id={kept[0]["id"]}',
+                f'mode="after", message_id={kept[-1]["id"]}',
+            )
+            out["left_out"] = len(items) - len(kept)
+            out["continue_with"] = {"after": newer_part, "around": f"{older_part} or {newer_part}"}.get(
+                mode, older_part
+            )
+        return reply(out)
 
     @add(READ)
     async def search(
@@ -303,23 +396,33 @@ def build_server(app: App) -> MCPServer:
         from_me: Annotated[bool, Field(description="Only the owner's messages (needs chat)")] = False,
         topic_id: TopicId = None,
     ) -> CallToolResult:
-        """Full-text search in one chat or across all chats, newest first."""
+        """Full-text search in one chat or across all chats, newest first. left_out counts matches
+        that did not fit into one answer; narrow the query to see them."""
         if chat is None:
             if from_me or topic_id:
                 raise ValueError("from_me and topic_id need a chat")
             msgs = await app.client.get_messages(None, search=query, limit=limit)
             items = []
             for m in msgs:
+                if has_login_codes(m):  # that a guessed code was found gives it away as well
+                    continue
                 ent = m.chat
                 brief = chat_brief(ent, me_id()) if ent is not None else {"id": m.chat_id}
                 items.append(as_dict(m, bool(getattr(ent, "forum", False)), chat=brief))
-            return reply({"messages": items})
+            return found_messages({}, items)
         entity = await tg.resolve(chat)
         msgs = await app.client.get_messages(
             entity, search=query, limit=limit, from_user="me" if from_me else None, reply_to=topic_id
         )
         forum = await forum_of(entity)
-        return reply({"chat": chat_brief(entity, me_id()), "messages": [as_dict(m, forum) for m in msgs]})
+        items = [as_dict(m, forum) for m in msgs if not has_login_codes(m)]
+        return found_messages({"chat": chat_brief(entity, me_id())}, items)
+
+    def found_messages(out: dict[str, Any], items: list[dict[str, Any]]) -> CallToolResult:
+        out["messages"] = fit(items)
+        if len(out["messages"]) < len(items):
+            out["left_out"] = len(items) - len(out["messages"])
+        return reply(out)
 
     @add(READ)
     async def list_topics(
@@ -352,31 +455,16 @@ def build_server(app: App) -> MCPServer:
                 )
         return reply({"chat": chat_brief(entity, me_id()), "topics": topics})
 
-    @add(LOCAL)
+    @add(WRITE)
     async def download_file(chat: Chat, message_id: MessageId) -> CallToolResult:
         """Save a message's file or photo into the configured download folder; returns the path."""
-        entity = await tg.resolve(chat)
-        msg = await app.client.get_messages(entity, ids=message_id)
-        if msg is None or msg.media is None or msg.file is None:
+        chat_id, msg = await media_of(chat, message_id)
+        if msg.media is None or msg.file is None:
             raise ValueError("this message has no downloadable file")
-        limit = cfg.max_download_mb * 1024 * 1024
-        too_big = Denied(f"the file is larger than {cfg.max_download_mb} MB (files.max_download_mb)")
-        if (msg.file.size or 0) > limit:
-            raise too_big
-        chat_id = utils.get_peer_id(entity)
         fallback = f"{chat_id}_{message_id}{msg.file.ext or ''}"
         path = unique_path(cfg.download_dir, safe_filename(msg.file.name or "", fallback))
         inside(path, (cfg.download_dir,))
-        # Opened here, not by Telethon: owner-only from the start, never over an existing file.
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                await app.client.download_media(msg, file=fh, progress_callback=stop_after(limit, too_big))
-            if not path.stat().st_size:
-                raise ValueError("Telegram returned no data for this file")
-        except BaseException:
-            path.unlink(missing_ok=True)
-            raise
+        await download(app.client, msg, path, cfg.max_download_mb)
         return reply({"path": str(path), "size": path.stat().st_size, "mime": msg.file.mime_type})
 
     # ------------------------------------------------------------------ mentions
@@ -402,6 +490,7 @@ def build_server(app: App) -> MCPServer:
                     break
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(cond.wait(), remaining)
+        rows = fit(rows)  # the rest stays pending and comes with the next call
         return reply(
             {
                 "mentions": rows,
@@ -439,13 +528,20 @@ def build_server(app: App) -> MCPServer:
         ] = 8,
         from_user: Annotated[
             str | int | None,
-            Field(description="In groups: whose reply to wait for. In private chats: the other person"),
+            Field(
+                description="In groups: whose reply to wait for; without it, anybody's message there counts. "
+                "In private chats: the other person"
+            ),
         ] = None,
+        topic_id: TopicId = None,
     ) -> CallToolResult:
-        """Wait for a specific person's reply, letting them finish a multi-message thought.
-        Returns their messages and next_after_id; pass next_after_id on the next call so the
-        same messages are never returned twice."""
+        """Wait for a reply, letting the person finish a multi-message thought. Returns their
+        messages and next_after_id; pass next_after_id on the next call so the same messages are
+        never returned twice. more=true means there is more to read already: call again at once."""
         entity = await tg.resolve(chat)
+        forum = await forum_of(entity)
+        if topic_id is not None and not forum:
+            raise ValueError("this chat has no topics; omit topic_id")
         chat_id = utils.get_peer_id(entity)
         target: int | None
         if from_user is not None:
@@ -456,18 +552,27 @@ def build_server(app: App) -> MCPServer:
             target = None
 
         def accept(m: Any) -> bool:
+            if not isinstance(m, types.Message):  # somebody joined, pinned, renamed
+                return False
+            if topic_id is not None and topic_of(m, forum) != topic_id:
+                return False
             if target is not None:
                 return m.sender_id == target
             sender = getattr(m, "sender", None)
             return not (isinstance(sender, types.User) and sender.bot) and m.sender_id != me_id()
 
-        forum = await forum_of(entity)
+        async def fetch_existing() -> tuple[list[Any], bool]:
+            """History after the cursor, oldest first, so that a long backlog comes in parts."""
+            history = app.client.iter_messages(entity, min_id=after_id, reverse=True, limit=MAX_SCAN, reply_to=topic_id)
+            found = [m async for m in history]
+            return found, len(found) >= MAX_SCAN
+
         queue = tg.subscribe(chat_id)
         try:
             result = await wait_reply_core(
                 after_id=after_id,
                 queue=queue,
-                fetch_existing=lambda: app.client.get_messages(entity, min_id=after_id, limit=100),
+                fetch_existing=fetch_existing,
                 accept=accept,
                 timeout=timeout,
                 settle=settle,
@@ -475,12 +580,15 @@ def build_server(app: App) -> MCPServer:
             )
         finally:
             tg.unsubscribe(chat_id, queue)
-        ids = [m.id for m in result.messages]
+        items = [as_dict(m, forum) for m in result.messages]
+        kept = fit(items)
+        cut = len(kept) < len(items)
         return reply(
             {
                 "chat": chat_brief(entity, me_id()),
-                "messages": [as_dict(m, forum) for m in result.messages],
-                "next_after_id": max([after_id, *ids]),
+                "messages": kept,
+                "next_after_id": kept[-1]["id"] if cut else result.next_after_id,
+                "more": cut or result.more,
                 "timed_out": result.timed_out,
                 "waited_s": result.waited_s,
                 "owner_wrote_ids": result.own_message_ids,
@@ -501,37 +609,31 @@ def build_server(app: App) -> MCPServer:
     ) -> CallToolResult:
         """Unread chats: who wrote, where, whether it is addressed to the owner and whether it
         looks like a question to them (with the signals behind that guess). Marks nothing read."""
-        return reply(
-            await build_digest(
-                tg,
-                max_chats=max_chats,
-                per_chat=per_chat,
-                include_muted=include_muted,
-                include_channels=include_channels,
-                include_bots=include_bots,
-            )
+        digest = await build_digest(
+            tg,
+            max_chats=max_chats,
+            per_chat=per_chat,
+            include_muted=include_muted,
+            include_channels=include_channels,
+            include_bots=include_bots,
         )
+        digest["chats"] = fit(digest["chats"])
+        digest["shown"] = len(digest["chats"])
+        return reply(digest)
 
     @add(READ)
     async def transcribe_voice(chat: Chat, message_id: MessageId) -> CallToolResult:
         """Transcribe a voice message, video note or audio locally on this Mac (mlx-whisper).
         Audio never leaves the machine; results are cached."""
-        entity = await tg.resolve(chat)
-        msg = await app.client.get_messages(entity, ids=message_id)
-        if msg is None:
-            raise ValueError("message not found")
-        result = await app.transcriber.transcribe(app.client, utils.get_peer_id(entity), msg)
-        return reply({"chat_id": utils.get_peer_id(entity), "message_id": message_id, **result})
+        chat_id, msg = await media_of(chat, message_id)
+        result = await app.transcriber.transcribe(app.client, chat_id, msg)
+        return reply({"chat_id": chat_id, "message_id": message_id, **result})
 
     @add(READ)
     async def view_media(chat: Chat, message_id: MessageId) -> CallToolResult:
         """Show a message's photo or image (downscaled JPEG), a PDF document, or the preview frame
         of a video/GIF/sticker."""
-        entity = await tg.resolve(chat)
-        msg = await app.client.get_messages(entity, ids=message_id)
-        if msg is None:
-            raise ValueError("message not found")
-        chat_id = utils.get_peer_id(entity)
+        chat_id, msg = await media_of(chat, message_id)
         name = (msg.file.name if msg.file else None) or f"{message_id}"
         kind, blocks = await fetch_view(app.client, msg, f"tg://chat/{chat_id}/message/{message_id}/{name}")
         meta = {"chat_id": chat_id, "message_id": message_id, "kind": kind, "caption": msg.message or ""}
@@ -570,7 +672,7 @@ def build_server(app: App) -> MCPServer:
             }
         )
 
-    @add(LOCAL)
+    @add(WRITE)
     async def export_messages(
         since: Annotated[str, Field(description="Start of the period, ISO date/datetime (UTC if no offset)")],
         until: Annotated[str | None, Field(description="End of the period; default now")] = None,
@@ -578,17 +680,23 @@ def build_server(app: App) -> MCPServer:
         include_forwarded: bool = False,
     ) -> CallToolResult:
         """Export the owner's own messages for a period to a JSONL file in the export folder.
-        Runs in the background while the server keeps working; progress shows in status."""
+        Runs in the background, one at a time, while the server keeps working; progress shows
+        in status."""
         start = _parse_when(since, "since")
         end = _parse_when(until, "until") if until else None
         if end and end <= start:
             raise ValueError("until must be after since")
+        if chats is not None and not chats:
+            raise ValueError("chats is empty; omit it to export all chats")
+        if app.export_tasks:
+            raise ValueError("an export is already running; see status")
         job = new_job(cfg.export_dir, start, end)
-        inside(cfg.export_dir / "x", (cfg.export_dir,))
         app.exports[job.id] = job
+        while len(app.exports) > KEEP_EXPORTS:
+            del app.exports[next(iter(app.exports))]
         task = asyncio.create_task(run_export(tg, job, start, end, chats, include_forwarded))
-        app._export_tasks.add(task)
-        task.add_done_callback(app._export_tasks.discard)
+        app.export_tasks.add(task)
+        task.add_done_callback(app.export_tasks.discard)
         return reply({"job": job.public()})
 
     # ------------------------------------------------------------------ operations
@@ -610,19 +718,6 @@ def build_server(app: App) -> MCPServer:
 
     # ------------------------------------------------------------------ writing
 
-    @contextlib.contextmanager
-    def journal_failure(tool: str, **fields: Any):
-        """Journal a write that did not finish. A cancelled one (the client gave up, the server is
-        stopping) may still have reached Telegram, and the journal says so."""
-        try:
-            yield
-        except asyncio.CancelledError:
-            app.audit.write(tool, ok=False, error="cancelled; outcome unknown", **fields)
-            raise
-        except Exception as exc:
-            app.audit.write(tool, ok=False, error=f"{type(exc).__name__}: {exc}", **fields)
-            raise
-
     async def guarded(
         tool: str,
         chat: Any,
@@ -631,23 +726,40 @@ def build_server(app: App) -> MCPServer:
         *,
         created_groups: bool = False,
         secret: tuple[str, ...] = (),
-    ) -> Any:
-        """Resolve the chat, enforce the send list, run the action, journal the outcome.
+        journal_only: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        """Resolve the chat, enforce the send list, run the action between two journal lines.
 
-        ``created_groups`` also admits groups this server created; ``secret`` names
-        result fields that must not reach the journal.
+        ``created_groups`` also admits groups this server created; ``secret`` names result
+        fields that must not reach the journal, ``journal_only`` those that stay in it.
         """
         entity = await tg.resolve(chat)
         chat_id = utils.get_peer_id(entity)
         allowed = created_groups and store.is_created_group(chat_id)
         if not allowed and not await app.send_list.allows(chat_id, tg.resolve_id):
-            app.audit.write(tool, ok=False, chat_id=chat_id, denied="not in access.send_to", **details)
-            raise Denied(f"chat {chat_id} is not in access.send_to; writing there is not allowed")
-        with journal_failure(tool, chat_id=chat_id, **details):
+            denied = Denied(f"chat {chat_id} is not in access.send_to; writing there is not allowed")
+            app.audit.refused(tool, denied, chat_id=chat_id, **details)
+            raise denied
+        with app.audit.attempt(tool, chat_id=chat_id, **details) as attempt:
             result = await action(entity)
-        journaled = {k: v for k, v in result.items() if k not in secret}
-        app.audit.write(tool, ok=True, chat_id=chat_id, result=journaled, **details)
-        return {"chat_id": chat_id, **result}
+            attempt.done(result={k: v for k, v in result.items() if k not in secret})
+        return {"chat_id": chat_id, **{k: v for k, v in result.items() if k not in journal_only}}
+
+    async def reply_target(entity: Any, reply_to: int | None, topic_id: int | None) -> int | None:
+        """The message to reply to. In a forum a reply lands in the topic of the message it answers,
+        and a message to a topic is a reply to the topic's first one."""
+        if topic_id is None:
+            return reply_to
+        if not await forum_of(entity):
+            raise ValueError("this chat has no topics; omit topic_id")
+        if reply_to is None:
+            return topic_id if topic_id != 1 else None  # General: where messages go by default
+        msg = await app.client.get_messages(entity, ids=reply_to)
+        if msg is None:
+            raise ValueError(f"message {reply_to} not found")
+        if topic_of(msg, True) != topic_id:
+            raise ValueError(f"message {reply_to} is in topic {topic_of(msg, True)}, not in {topic_id}")
+        return reply_to
 
     def check_text(text: str, limit: int = MAX_TEXT) -> None:
         if not text.strip():
@@ -655,7 +767,7 @@ def build_server(app: App) -> MCPServer:
         if len(text) > limit:
             raise ValueError(f"text is {len(text)} characters; Telegram's limit is {limit}. Split it into parts.")
 
-    @add(LOCAL, Access.DRAFT)
+    @add(DESTRUCTIVE, Access.DRAFT)
     async def save_draft(
         chat: Chat,
         text: Annotated[str, Field(description="Draft text; empty string clears the draft")],
@@ -663,17 +775,19 @@ def build_server(app: App) -> MCPServer:
         topic_id: TopicId = None,
     ) -> CallToolResult:
         """Put text into the chat's input field in the owner's Telegram apps as a draft.
-        Sends nothing; the owner reviews and sends it themselves."""
+        Sends nothing; the owner reviews and sends it themselves. Replaces a draft already there."""
         if len(text) > MAX_TEXT:
             raise ValueError(f"text is {len(text)} characters; Telegram's limit is {MAX_TEXT}")
         entity = await tg.resolve(chat)
         chat_id = utils.get_peer_id(entity)
-        target = reply_to or topic_id
+        target = await reply_target(entity, reply_to, topic_id)
         reply_obj = types.InputReplyToMessage(reply_to_msg_id=target, top_msg_id=topic_id) if target else None
         details = {"text": text, "reply_to": reply_to, "topic_id": topic_id}
-        with journal_failure("save_draft", chat_id=chat_id, **details):
-            await app.client(functions.messages.SaveDraftRequest(peer=entity, message=text, reply_to=reply_obj))
-        app.audit.write("save_draft", ok=True, chat_id=chat_id, **details)
+        with app.audit.attempt("save_draft", chat_id=chat_id, **details) as attempt:
+            request = functions.messages.SaveDraftRequest(peer=entity, message=text, reply_to=reply_obj)
+            if not await app.client(request):
+                raise ValueError("Telegram did not save the draft")
+            attempt.done()
         return reply({"chat_id": chat_id, "saved": True, "cleared": text == ""})
 
     @add(WRITE, Access.SEND)
@@ -683,17 +797,16 @@ def build_server(app: App) -> MCPServer:
         reply_to: Annotated[int | None, Field(description="Message id to reply to")] = None,
         silent: Annotated[bool, Field(description="Send without notification sound")] = False,
         topic_id: TopicId = None,
-        formatting: Annotated[str, Field(description="plain (default), markdown or html")] = "plain",
+        formatting: Literal["plain", "markdown", "html"] = "plain",
     ) -> CallToolResult:
         """Send a text message. Returns the new message_id."""
         check_text(text)
-        parse_mode = {"plain": None, "markdown": "md", "html": "html"}.get(formatting, "invalid")
-        if parse_mode == "invalid":
-            raise ValueError("formatting must be plain, markdown or html")
+        parse_mode = {"plain": None, "markdown": "md", "html": "html"}[formatting]
 
         async def action(entity):
+            target = await reply_target(entity, reply_to, topic_id)
             m = await app.client.send_message(
-                entity, text, reply_to=reply_to or topic_id, silent=silent, parse_mode=parse_mode, link_preview=False
+                entity, text, reply_to=target, silent=silent, parse_mode=parse_mode, link_preview=False
             )
             return {"message_id": m.id, "date": iso(m.date)}
 
@@ -721,7 +834,7 @@ def build_server(app: App) -> MCPServer:
                 entity,
                 str(resolved),
                 caption=caption or "",
-                reply_to=reply_to or topic_id,
+                reply_to=await reply_target(entity, reply_to, topic_id),
                 silent=silent,
                 parse_mode=None,
             )
@@ -730,13 +843,13 @@ def build_server(app: App) -> MCPServer:
         details = {"path": str(resolved), "caption": caption, "reply_to": reply_to, "topic_id": topic_id}
         return reply(await guarded("send_file", chat, details, action))
 
-    @add(WRITE, Access.SEND)
+    @add(DESTRUCTIVE, Access.SEND)
     async def react(
         chat: Chat,
         message_id: MessageId,
         emoji: Annotated[str, Field(description='Reaction emoji, e.g. "👍"; empty string removes the reaction')],
     ) -> CallToolResult:
-        """Set or remove the owner's reaction on a message."""
+        """Set the owner's reaction on a message, instead of the one already there, or remove it."""
 
         async def action(entity):
             reaction = [types.ReactionEmoji(emoticon=emoji)] if emoji else []
@@ -758,22 +871,21 @@ def build_server(app: App) -> MCPServer:
     ) -> CallToolResult:
         """Schedule a text message with Telegram's own scheduler. Returns the scheduled message id."""
         check_text(text)
-        when = _parse_when(send_at, "send_at")
-        now = datetime.now(UTC)
-        if when < now + timedelta(seconds=15):
-            raise ValueError("send_at must be at least 15 seconds in the future")
-        if when > now + timedelta(days=365):
+        when = _parse_when(send_at, "send_at", need_zone=True)
+        if when > datetime.now(UTC) + timedelta(days=365):
             raise ValueError("send_at must be within a year")
 
+        def check_lead() -> None:
+            if when < datetime.now(UTC) + SCHEDULE_LEAD:
+                raise ValueError(f"send_at must be at least {SCHEDULE_LEAD.seconds} seconds in the future")
+
+        check_lead()
+
         async def action(entity):
+            target = await reply_target(entity, reply_to, topic_id)
+            check_lead()  # again: looking the chat up can take a while
             m = await app.client.send_message(
-                entity,
-                text,
-                reply_to=reply_to or topic_id,
-                silent=silent,
-                schedule=when,
-                parse_mode=None,
-                link_preview=False,
+                entity, text, reply_to=target, silent=silent, schedule=when, parse_mode=None, link_preview=False
             )
             return {"scheduled_message_id": m.id, "send_at": iso(when)}
 
@@ -791,6 +903,10 @@ def build_server(app: App) -> MCPServer:
                 raise ValueError(f"{ref!r} is not a person")
             found[entity.id] = entity
         return list(found.values())
+
+    def only_group(entity: Any) -> None:
+        if tg.chat_type(entity) not in ("group", "supergroup", "forum"):
+            raise ValueError(f"{display_name(entity)!r} is not a group")
 
     async def invite(group: Any, users: list[types.User]) -> dict[str, Any]:
         """Add people one by one: Telegram's answer then says exactly who was refused and why."""
@@ -845,19 +961,17 @@ def build_server(app: App) -> MCPServer:
             raise ValueError(f"about is {len(about)} characters; Telegram's limit is {MAX_GROUP_ABOUT}")
         users = await people(list(members))
         details = {"title": title, "about": about}
-        with journal_failure("create_group", **details):
+        with app.audit.attempt("create_group", **details) as attempt:
             result = await app.client(functions.channels.CreateChannelRequest(title=title, about=about, megagroup=True))
-        group = result.chats[0]
-        chat_id = utils.get_peer_id(group)
-        # From here on the group exists: it is recorded before anything else can fail.
-        store.add_created_group(chat_id, title)
-        app.audit.write("create_group", ok=True, chat_id=chat_id, **details)
+            chat_id = utils.get_peer_id(result.chats[0])
+            # From here on the group exists: it is recorded before anything else can fail.
+            store.add_created_group(chat_id, title)
+            attempt.done(result={"chat_id": chat_id})
         outcome = {"added": [], "not_added": []}
         if users:
-            who = {"members": [u.id for u in users]}
-            with journal_failure("add_members", chat_id=chat_id, **who):
-                outcome = await invite(group, users)
-            app.audit.write("add_members", ok=True, chat_id=chat_id, result=outcome, **who)
+            with app.audit.attempt("add_members", chat_id=chat_id, members=[u.id for u in users]) as attempt:
+                outcome = await invite(result.chats[0], users)
+                attempt.done(result=outcome)
         return reply({"chat_id": chat_id, "title": title, **outcome})
 
     @add(WRITE, Access.SEND, enabled=cfg.groups)
@@ -867,8 +981,7 @@ def build_server(app: App) -> MCPServer:
         users = await people(members)
 
         async def action(entity):
-            if tg.chat_type(entity) not in ("group", "supergroup", "forum"):
-                raise ValueError(f"{chat!r} is not a group")
+            only_group(entity)
             return await invite(entity, users)
 
         details = {"members": [u.id for u in users]}
@@ -880,10 +993,43 @@ def build_server(app: App) -> MCPServer:
         others add them. Anyone who has the link can join; nothing is sent to anybody."""
 
         async def action(entity):
+            only_group(entity)
             invite_link = await app.client(functions.messages.ExportChatInviteRequest(peer=entity))
             return {"link": invite_link.link}
 
         return reply(await guarded("create_invite_link", chat, {}, action, created_groups=True, secret=("link",)))
+
+    @add(DESTRUCTIVE, Access.SEND, enabled=cfg.groups)
+    async def set_admin(
+        chat: Chat,
+        user: Annotated[str | int, Field(description='The group member: "@username" or numeric user id')],
+        rights: Annotated[
+            list[AdminRight],
+            Field(description="Exactly what they may do; replaces earlier rights. Empty list = ordinary member again"),
+        ],
+        title: Annotated[str, Field(max_length=16, description="Shown next to their name, up to 16 characters")] = "",
+    ) -> CallToolResult:
+        """Make a member of a group its admin, change an admin's rights, or take them away.
+        The right to appoint other admins cannot be given here."""
+        (person,) = await people([user])
+        granted = sorted(set(rights))
+
+        async def action(entity):
+            only_group(entity)
+            if isinstance(entity, types.Chat):
+                raise ValueError("this is a basic group, whose admins get every right at once; do it in a Telegram app")
+            await app.client(
+                functions.channels.EditAdminRequest(
+                    channel=utils.get_input_channel(entity),
+                    user_id=utils.get_input_user(person),
+                    admin_rights=types.ChatAdminRights(**dict.fromkeys(granted, True)),
+                    rank=title,
+                )
+            )
+            return {"user_id": person.id, "name": display_name(person), "rights": granted}
+
+        details = {"user": person.id, "rights": granted, "title": title}
+        return reply(await guarded("set_admin", chat, details, action, created_groups=True))
 
     async def own_messages(entity: Any, ids: list[int]) -> list[Any]:
         msgs = await app.client.get_messages(entity, ids=ids)
@@ -913,14 +1059,16 @@ def build_server(app: App) -> MCPServer:
         message_ids: Annotated[list[int], Field(min_length=1, max_length=100)],
         for_everyone: Annotated[bool, Field(description="Delete for all participants, not only for the owner")] = True,
     ) -> CallToolResult:
-        """Delete the owner's own messages."""
+        """Delete the owner's own messages. Their texts stay in this server's journal."""
 
         async def action(entity):
+            if not for_everyone and isinstance(entity, types.Channel):
+                raise ValueError("in this kind of chat a message can only be deleted for everyone")
             msgs = await own_messages(entity, message_ids)
             await app.client.delete_messages(entity, message_ids, revoke=for_everyone)
             return {"deleted": message_ids, "texts": [m.message for m in msgs]}
 
         details = {"message_ids": message_ids, "for_everyone": for_everyone}
-        return reply(await guarded("delete_message", chat, details, action))
+        return reply(await guarded("delete_message", chat, details, action, journal_only=("texts",)))
 
     return server

@@ -21,6 +21,8 @@ MAX_SETTLE_TOTAL_S = 180.0
 class ReplyResult:
     messages: list[Any]
     timed_out: bool
+    next_after_id: int
+    more: bool = False  # history was not read to the end; call again with next_after_id
     own_message_ids: list[int] = field(default_factory=list)
     waited_s: float = 0.0
 
@@ -29,7 +31,7 @@ async def wait_for_reply(
     *,
     after_id: int,
     queue: asyncio.Queue,
-    fetch_existing: Callable[[], Awaitable[list[Any]]],
+    fetch_existing: Callable[[], Awaitable[tuple[list[Any], bool]]],
     accept: Callable[[Any], bool],
     timeout: float,
     settle: float,
@@ -43,7 +45,10 @@ async def wait_for_reply(
     collecting until ``settle`` seconds pass with nothing new and no fresh
     typing notification, capped at ``max_settle_total`` after the first.
     ``queue`` must be subscribed before ``fetch_existing`` runs so nothing
-    falls between the history read and the live feed.
+    falls between the history read and the live feed. ``fetch_existing`` returns
+    the messages after the cursor, oldest first, and whether it stopped before
+    the newest one; then the result comes back at once with ``more`` set.
+    An edited message replaces the version collected before.
     """
     settle = max(settle, 0.5)
     start = clock()
@@ -56,16 +61,36 @@ async def wait_for_reply(
         if getattr(message, "out", False):
             own.add(message.id)
             return False
-        if message.id in collected or not accept(message):
+        if not accept(message):
+            return False
+        known = collected.get(message.id)
+        if known is not None and not _is_newer(message, known):
             return False
         collected[message.id] = message
         return True
 
-    for message in await fetch_existing():
+    def result(cursor: int, *, more: bool = False) -> ReplyResult:
+        return ReplyResult(
+            messages=[collected[k] for k in sorted(collected)],
+            timed_out=not collected and not more,
+            next_after_id=cursor,
+            more=more,
+            own_message_ids=sorted(own),
+            waited_s=round(clock() - start, 1),
+        )
+
+    existing, partial = await fetch_existing()
+    for message in existing:
         take(message)
+    if partial:
+        return result(max(m.id for m in existing), more=True)
     first_at = last_at = clock() if collected else None
 
     while True:
+        while not queue.empty():  # before any deadline check: what has arrived counts
+            if take(queue.get_nowait()):
+                last_at = clock()
+                first_at = first_at or last_at
         now = clock()
         until = min(last_at + settle, first_at + max_settle_total) if collected else start + timeout
         remaining = until - now
@@ -73,19 +98,18 @@ async def wait_for_reply(
             if collected and typing_active() and now < first_at + max_settle_total:
                 last_at = now  # still typing: give them one more settle window
                 continue
-            break
+            return result(max(collected, default=after_id))
         try:
             message = await asyncio.wait_for(queue.get(), remaining)
         except TimeoutError:
             continue
         if take(message):
             last_at = clock()
-            if first_at is None:
-                first_at = last_at
+            first_at = first_at or last_at
 
-    return ReplyResult(
-        messages=[collected[k] for k in sorted(collected)],
-        timed_out=not collected,
-        own_message_ids=sorted(own),
-        waited_s=round(clock() - start, 1),
-    )
+
+def _is_newer(message: Any, known: Any) -> bool:
+    """Whether ``message`` is a later edit of ``known``."""
+    if message.edit_date is None:
+        return False
+    return known.edit_date is None or message.edit_date > known.edit_date

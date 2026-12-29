@@ -63,8 +63,9 @@ async def run_export(
     client = tg.client
     tmp = Path(job.path + ".part")
     try:
-        if chat_refs:
-            entities = [await tg.resolve(ref) for ref in chat_refs]
+        if chat_refs is not None:
+            found = [await tg.resolve(ref) for ref in chat_refs]
+            entities = list({utils.get_peer_id(e): e for e in found}.values())  # each chat once
         else:
             dialogs = await tg.dialogs(force=True)
             entities = [
@@ -73,7 +74,7 @@ async def run_export(
                 if d.date and d.date >= since and tg.chat_type(d.entity) not in ("channel", "unavailable")
             ]
         job.chats_total = len(entities)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             for entity in entities:
                 kind = tg.chat_type(entity)
@@ -103,6 +104,10 @@ async def run_export(
                 await asyncio.sleep(0)
         os.replace(tmp, job.path)
         job.status = "done"
+    except asyncio.CancelledError:  # the server is stopping
+        job.status = "cancelled"
+        tmp.unlink(missing_ok=True)
+        raise
     except Exception as exc:
         log.exception("export %s failed", job.id)
         job.status = "failed"

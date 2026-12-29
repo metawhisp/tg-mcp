@@ -82,3 +82,27 @@ def test_free_port_is_bound_and_listening():
             pass
     finally:
         sock.close()
+
+
+async def test_only_authorized_http_reaches_the_server():
+    from tg_mcp.http import BearerAuth
+
+    reached, sent = [], []
+
+    async def inner(scope, receive, send):
+        reached.append(scope["type"])
+
+    async def send(message):
+        sent.append(message)
+
+    guard = BearerAuth(inner, TOKEN)
+    await guard({"type": "lifespan"}, None, send)
+    await guard({"type": "websocket", "headers": []}, None, send)
+    assert reached == ["lifespan"] and sent == [{"type": "websocket.close", "code": 1008}]
+
+
+def test_an_address_other_computers_use_is_accepted_as_host(tmp_path):
+    from tg_mcp.http import security_settings
+
+    cfg = replace(load_config(tmp_path), http_host="fd00::5", allow_remote=True)
+    assert "[fd00::5]:8765" in security_settings(cfg).allowed_hosts

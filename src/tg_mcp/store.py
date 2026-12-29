@@ -1,4 +1,5 @@
-"""SQLite state: the owner's mention queue, the transcript cache and the groups this server created.
+"""SQLite state: whose account this is, the owner's mention queue, the transcript cache, the
+groups this server created and the accounts behind the usernames in ``access.send_to``.
 
 The queue is the source of truth for tags. Rows are written by the Telegram
 event handler whether or not any MCP client is connected, survive restarts,
@@ -50,6 +51,15 @@ CREATE TABLE IF NOT EXISTS created_groups (
     title      TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owner (
+    one     INTEGER PRIMARY KEY CHECK (one = 1),
+    user_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS send_to_pins (
+    entry     TEXT PRIMARY KEY,
+    chat_id   INTEGER NOT NULL,
+    pinned_at TEXT NOT NULL
+);
 """
 
 MENTION_FIELDS = (
@@ -90,6 +100,37 @@ class Store:
         with self._lock:
             self._db.close()
 
+    # -- whose account ------------------------------------------------------
+
+    def owner(self) -> int | None:
+        with self._lock:
+            row = self._db.execute("SELECT user_id FROM owner").fetchone()
+        return row[0] if row else None
+
+    def claim(self, user_id: int) -> int:
+        """Bind this state to the first account that uses it. Returns the account it belongs to."""
+        with self._lock:
+            self._db.execute("INSERT OR IGNORE INTO owner VALUES (1, ?)", (user_id,))
+            return self._db.execute("SELECT user_id FROM owner").fetchone()[0]
+
+    # -- accounts behind access.send_to names --------------------------------
+
+    def pinned(self, entry: str) -> int | None:
+        with self._lock:
+            row = self._db.execute("SELECT chat_id FROM send_to_pins WHERE entry = ?", (entry.lower(),)).fetchone()
+        return row[0] if row else None
+
+    def pin(self, entry: str, chat_id: int) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR IGNORE INTO send_to_pins VALUES (?, ?, ?)", (entry.lower(), chat_id, utcnow()))
+
+    def keep_pins(self, entries: Iterable[str]) -> None:
+        """Forget names that are no longer in the configuration."""
+        keep = [e.lower() for e in entries]
+        marks = ", ".join("?" for _ in keep)
+        with self._lock:
+            self._db.execute(f"DELETE FROM send_to_pins WHERE entry NOT IN ({marks})", keep)
+
     # -- mentions -----------------------------------------------------------
 
     def add_mention(self, record: dict[str, Any]) -> int | None:
@@ -105,6 +146,24 @@ class Store:
                 (*values, utcnow()),
             )
             return cur.lastrowid if cur.rowcount else None
+
+    def update_mention(self, chat_id: int, message_id: int, text: str) -> bool:
+        """The author edited a tagged message that nobody has handled yet."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE mentions SET text = ? WHERE chat_id = ? AND message_id = ? AND acked_at IS NULL",
+                (text, chat_id, message_id),
+            )
+            return cur.rowcount > 0
+
+    def withdraw_mention(self, chat_id: int, message_id: int) -> bool:
+        """The author edited the tag away before anybody handled it."""
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM mentions WHERE chat_id = ? AND message_id = ? AND acked_at IS NULL",
+                (chat_id, message_id),
+            )
+            return cur.rowcount > 0
 
     def mentions(
         self, *, after_id: int | None = None, include_acked: bool = False, limit: int = 50

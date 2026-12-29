@@ -5,7 +5,7 @@ Layout of ``$TG_MCP_HOME`` (default ``~/.config/tg-mcp``)::
     config.toml     non-secret settings (access level, send list, folders, http)
     .env            secrets: TG_API_ID, TG_API_HASH, TG_MCP_HTTP_TOKEN (mode 600)
     tg-mcp.session  Telethon session (mode 600)
-    state.db        SQLite: mention queue, transcript cache
+    state.db        SQLite: account id, mention queue, transcript cache, whom send_to names mean
     audit.jsonl     one line per write attempt
     files/          default download folder
     exports/        default export folder
@@ -17,10 +17,13 @@ Nothing in this module ever prints a secret.
 from __future__ import annotations
 
 import enum
+import ipaddress
 import os
+import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 HOME_ENV = "TG_MCP_HOME"
 SECRET_KEYS = ("TG_API_ID", "TG_API_HASH", "TG_MCP_HTTP_TOKEN")
@@ -35,18 +38,19 @@ CONFIG_TEMPLATE = """\
 # send   - + send_message, send_file, react, schedule_message
 # manage - + edit_message, delete_message (own messages only)
 level = "read"
-# Chats the send-level tools may write to: "me" (Saved Messages), "@username",
-# a numeric chat id, or "*" for any chat. Empty list = nowhere.
+# Chats the send-level tools may write to: "me" (Saved Messages), a numeric chat id,
+# "@username", or "*" for any chat. Empty list = nowhere. A @username is looked up once
+# and then keeps meaning that account, even if somebody else takes the name later.
 send_to = ["me"]
-# true = + create_group, add_members, create_invite_link (needs level "send" or higher).
-# People can be added to groups in send_to and to groups this server created.
+# true = + create_group, add_members, set_admin, create_invite_link (needs level "send"
+# or higher). They work on groups in send_to and on groups this server created.
 groups = false
 
 [files]
 # Relative paths are inside the tg-mcp home folder.
 download_dir = "files"
 export_dir = "exports"
-# Folders send_file may read from. Empty = the download folder only.
+# List of folders send_file may read from. Empty = the download folder only.
 send_from = []
 max_download_mb = 200
 
@@ -55,11 +59,15 @@ host = "127.0.0.1"
 port = 8765
 # Extra browser origins allowed to call the HTTP endpoint (normally none).
 allowed_origins = []
+# Needed for a host other computers can reach. The traffic is not encrypted.
+allow_remote = false
 
 [transcribe]
 model = "mlx-community/whisper-large-v3-turbo"
 # Empty = detect the language per message.
 language = ""
+# Longer recordings are transcribed up to this point.
+max_minutes = 120
 """
 
 
@@ -100,6 +108,8 @@ class Config:
     allowed_origins: tuple[str, ...] = ()
     transcribe_model: str = DEFAULT_TRANSCRIBE_MODEL
     transcribe_language: str | None = None
+    transcribe_max_minutes: int = 120
+    allow_remote: bool = False
 
     @property
     def session_path(self) -> Path:
@@ -200,8 +210,16 @@ def write_private(path: Path, text: str) -> None:
 
 
 def ensure_home(home: Path) -> None:
-    home.mkdir(parents=True, exist_ok=True)
-    os.chmod(home, 0o700)
+    """Create the settings folder for the owner only. An existing folder is never re-moded:
+    `--home .` must not lock other people out of a shared project."""
+    if not home.is_dir():
+        home.mkdir(parents=True, mode=0o700)
+        os.chmod(home, 0o700)
+    elif home.stat().st_mode & 0o077:
+        raise ConfigError(
+            f"{home} can be opened by other users of this computer, and it holds the Telegram session. "
+            f"Use a folder just for tg-mcp, or run: chmod 700 '{home}'"
+        )
 
 
 def _resolve_dir(home: Path, value: str | None, default: str) -> Path:
@@ -209,14 +227,80 @@ def _resolve_dir(home: Path, value: str | None, default: str) -> Path:
     return path if path.is_absolute() else home / path
 
 
+class _Table:
+    """One [table] of config.toml. A wrong type or an unknown name is an error: a setting
+    that silently means something else is worse than a server that does not start."""
+
+    def __init__(self, data: dict[str, Any], name: str):
+        self.name = name
+        self.values = data.pop(name, {})
+        if not isinstance(self.values, dict):
+            raise ConfigError(f"[{name}] must be a table")
+
+    def take(self, key: str, default: Any, kind: type, wanted: str) -> Any:
+        value = self.values.pop(key, default)
+        if not isinstance(value, kind) or (isinstance(value, bool) and kind is not bool):
+            raise ConfigError(f"{self.name}.{key} must be {wanted}; got {value!r}")
+        return value
+
+    def text(self, key: str, default: str) -> str:
+        return self.take(key, default, str, "text in quotes").strip()
+
+    def flag(self, key: str) -> bool:
+        return self.take(key, False, bool, "true or false")
+
+    def number(self, key: str, default: int, low: int, high: int) -> int:
+        value = self.take(key, default, int, "a number")
+        if not low <= value <= high:
+            raise ConfigError(f"{self.name}.{key} must be between {low} and {high}; got {value}")
+        return value
+
+    def items(self, key: str, default: list, kinds: Any = str) -> tuple[str, ...]:
+        values = self.take(key, default, list, 'a list, like ["one", "two"]')
+        for v in values:
+            if isinstance(v, bool) or not isinstance(v, kinds) or not str(v).strip():
+                raise ConfigError(f"{self.name}.{key} has an entry that cannot be used: {v!r}")
+        return tuple(str(v).strip() for v in values)
+
+    def finish(self) -> None:
+        if self.values:
+            raise ConfigError(f"unknown setting: {self.name}.{next(iter(self.values))}")
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def with_http(cfg: Config, host: str | None = None, port: int | None = None) -> Config:
+    """The configuration with the HTTP address set, checked the same way wherever it came from."""
+    cfg = replace(
+        cfg,
+        http_host=cfg.http_host if host is None else host,
+        http_port=cfg.http_port if port is None else port,
+    )
+    if not 1 <= cfg.http_port <= 65535:
+        raise ConfigError(f"http.port must be between 1 and 65535; got {cfg.http_port}")
+    if not cfg.allow_remote and not is_loopback(cfg.http_host):
+        raise ConfigError(
+            f"http.host {cfg.http_host} can be reached from other computers, and the traffic is not encrypted. "
+            "Use 127.0.0.1, or set [http] allow_remote = true if something else protects the connection"
+        )
+    return cfg
+
+
 def load_config(home: Path | None = None) -> Config:
-    home = (home or default_home()).expanduser()
-    data: dict = {}
+    home = (home or default_home()).expanduser().absolute()
     cfg_file = home / "config.toml"
+    data: dict[str, Any] = {}
     if cfg_file.exists():
         try:
             data = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
-        except tomllib.TOMLDecodeError as exc:
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
             raise ConfigError(f"{cfg_file}: {exc}") from exc
 
     env = read_env_file(home / ".env")
@@ -231,36 +315,47 @@ def load_config(home: Path | None = None) -> Config:
         except ValueError:
             raise ConfigError("TG_API_ID must be a number") from None
 
-    access = data.get("access", {})
-    files = data.get("files", {})
-    http = data.get("http", {})
-    transcribe = data.get("transcribe", {})
+    secrets = {
+        "api_id": api_id,
+        "api_hash": env.get("TG_API_HASH") or None,
+        "http_token": env.get("TG_MCP_HTTP_TOKEN") or None,
+    }
+    try:
+        return replace(_from_toml(home, data), **secrets)
+    except ConfigError as exc:
+        raise ConfigError(f"{cfg_file}: {exc}") from None
 
-    send_to = access.get("send_to", ["me"])
-    if not isinstance(send_to, list) or not all(isinstance(x, str | int) for x in send_to):
-        raise ConfigError("access.send_to must be a list of chat references")
 
-    groups = access.get("groups", False)
-    if not isinstance(groups, bool):
-        raise ConfigError(f"access.groups must be true or false; got {groups!r}")
+def _from_toml(home: Path, data: dict[str, Any]) -> Config:
+    access, files = _Table(data, "access"), _Table(data, "files")
+    http, transcribe = _Table(data, "http"), _Table(data, "transcribe")
+    if data:
+        raise ConfigError(f"unknown section: {next(iter(data))}")
 
-    language = str(transcribe.get("language", "") or "").strip() or None
-
-    return Config(
+    send_to = access.items("send_to", ["me"], str | int)
+    for entry in send_to:
+        if re.search(r"/(\+|joinchat/)", entry):
+            raise ConfigError(
+                "access.send_to has an invite link, which lets anybody join; "
+                "use the numeric chat id (find_chat shows it)"
+            )
+    cfg = Config(
         home=home,
-        api_id=api_id,
-        api_hash=env.get("TG_API_HASH") or None,
-        access=Access.parse(str(access.get("level", "read"))),
-        send_to=tuple(str(x).strip() for x in send_to if str(x).strip()),
-        groups=groups,
-        download_dir=_resolve_dir(home, files.get("download_dir"), "files"),
-        export_dir=_resolve_dir(home, files.get("export_dir"), "exports"),
-        send_from=tuple(_resolve_dir(home, p, "files") for p in files.get("send_from", []) or []),
-        max_download_mb=int(files.get("max_download_mb", 200)),
-        http_host=str(http.get("host", "127.0.0.1")),
-        http_port=int(http.get("port", 8765)),
-        http_token=env.get("TG_MCP_HTTP_TOKEN") or None,
-        allowed_origins=tuple(str(o) for o in http.get("allowed_origins", []) or []),
-        transcribe_model=str(transcribe.get("model", DEFAULT_TRANSCRIBE_MODEL)),
-        transcribe_language=language,
+        access=Access.parse(access.text("level", "read")),
+        send_to=send_to,
+        groups=access.flag("groups"),
+        download_dir=_resolve_dir(home, files.text("download_dir", "files"), "files"),
+        export_dir=_resolve_dir(home, files.text("export_dir", "exports"), "exports"),
+        send_from=tuple(_resolve_dir(home, p, "files") for p in files.items("send_from", [])),
+        max_download_mb=files.number("max_download_mb", 200, 1, 4096),
+        http_host=http.text("host", "127.0.0.1"),
+        http_port=http.number("port", 8765, 1, 65535),
+        allowed_origins=http.items("allowed_origins", []),
+        allow_remote=http.flag("allow_remote"),
+        transcribe_model=transcribe.text("model", DEFAULT_TRANSCRIBE_MODEL),
+        transcribe_language=transcribe.text("language", "") or None,
+        transcribe_max_minutes=transcribe.number("max_minutes", 120, 1, 1440),
     )
+    for table in (access, files, http, transcribe):
+        table.finish()
+    return with_http(cfg)

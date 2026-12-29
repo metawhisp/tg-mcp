@@ -6,7 +6,7 @@ import stat
 import pytest
 
 from tg_mcp.config import Access, ConfigError, load_config, read_env_file, write_env_value
-from tg_mcp.guard import AuditLog, Denied, SendList, inside, safe_filename, unique_path
+from tg_mcp.guard import AuditLog, Denied, inside, safe_filename, unique_path
 
 
 def test_defaults_are_read_only(tmp_path, monkeypatch):
@@ -77,24 +77,6 @@ def test_safe_filename_and_unique_path(tmp_path):
     first = unique_path(tmp_path, "a.txt")
     first.write_text("x")
     assert unique_path(tmp_path, "a.txt").name == "a (1).txt"
-
-
-async def test_send_list_resolves_entries_and_retries_failures():
-    calls = []
-
-    async def resolve(ref):
-        calls.append(ref)
-        if ref == "@gone":
-            raise ValueError("nope")
-        return {"me": 1, "@friend": 2}[ref]
-
-    sl = SendList(("me", "@friend", "@gone"))
-    assert await sl.allows(1, resolve)
-    assert await sl.allows(2, resolve)
-    assert not await sl.allows(3, resolve)
-    assert calls.count("@gone") == 3 and calls.count("me") == 1
-    assert await SendList(("*",)).allows(42, resolve)
-    assert not await SendList(()).allows(1, resolve)
 
 
 def test_audit_log_is_jsonl_and_private(tmp_path):

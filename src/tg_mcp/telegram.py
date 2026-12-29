@@ -4,15 +4,16 @@ One process holds one Telethon session; a file lock enforces it, because
 Telegram invalidates an authorization key that two clients use at once.
 
 Event handlers run for the whole life of the process, independent of MCP
-clients: new and edited group messages that tag the owner go into the SQLite
-queue, every message is fanned out to live ``wait_for_reply`` subscribers,
-and typing notifications are remembered for the reply settle logic.
+clients: group messages that tag the owner go into the SQLite queue (an edit
+updates or withdraws the entry), every message and edit is fanned out to live
+``wait_for_reply`` subscribers, and typing notifications are remembered for the
+reply settle logic.
 """
 
 from __future__ import annotations
 
 import asyncio
-import fcntl
+import contextlib
 import logging
 import os
 import platform
@@ -25,14 +26,15 @@ from telethon import TelegramClient, errors, events, functions, utils
 from telethon.tl import types
 
 from . import __version__
-from .config import Config
-from .mentions import Owner, is_group_message, tag_reason
+from .config import Config, ConfigError
+from .mentions import Owner, tag_reason
 from .serialize import chat_type, display_name, iso, reply_to_id, topic_id, usernames
 from .store import Store, utcnow
 
 log = logging.getLogger("tg_mcp.telegram")
 
 TYPING_FRESH_S = 6.0
+MAX_TYPING_NOTES = 1000
 ENTITY_TTL_S = 600.0
 DIALOGS_TTL_S = 300.0
 SELF_REFS = {"me", "self", "saved", "saved messages"}
@@ -60,6 +62,8 @@ class SessionLock:
         self._fd: int | None = None
 
     def acquire(self) -> None:
+        import fcntl  # Unix only; the command line says so before it gets here
+
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -71,8 +75,10 @@ class SessionLock:
             ) from None
         self._fd = fd
 
-    def release(self) -> None:
+    def close(self) -> None:
         if self._fd is not None:
+            import fcntl
+
             fcntl.flock(self._fd, fcntl.LOCK_UN)
             os.close(self._fd)
             self._fd = None
@@ -80,7 +86,6 @@ class SessionLock:
 
 def make_client(cfg: Config, *, retry_forever: bool = False) -> TelegramClient:
     api_id, api_hash = cfg.require_api()
-    cfg.home.mkdir(parents=True, exist_ok=True)
     if not cfg.session_path.exists():
         os.close(os.open(cfg.session_path, os.O_WRONLY | os.O_CREAT, 0o600))
     os.chmod(cfg.session_path, 0o600)
@@ -97,6 +102,16 @@ def make_client(cfg: Config, *, retry_forever: bool = False) -> TelegramClient:
         retry_delay=5,
         auto_reconnect=True,
     )
+
+
+def claim_home(cfg: Config, store: Store, me: types.User) -> None:
+    """One settings folder serves one account: its queue, transcripts, pinned recipients and
+    created groups would be wrong, and some of them dangerous, under another."""
+    if store.claim(me.id) != me.id:
+        raise ConfigError(
+            f"{cfg.home} belongs to another Telegram account (user id {store.owner()}, this one is {me.id}). "
+            "Give each account a folder of its own: tg-mcp --home <folder> ..."
+        )
 
 
 class Telegram:
@@ -125,12 +140,18 @@ class Telegram:
         self.client.add_event_handler(self._on_new_message, events.NewMessage())
         self.client.add_event_handler(self._on_edited_message, events.MessageEdited())
         self.client.add_event_handler(self._on_user_update, events.UserUpdate())
+        self.client.add_event_handler(self._on_user_name, events.Raw(types.UpdateUserName))
         await self.client.connect()
         if not await self.client.is_user_authorized():
             await self.client.disconnect()
             raise NotAuthorized("the session is not logged in; run `tg-mcp login` first")
-        self.me = await self.client.get_me()
-        self.owner = Owner.from_user(self.me)
+        me = await self.client.get_me()
+        try:
+            claim_home(self.cfg, self.store, me)
+        except ConfigError:
+            await self.client.disconnect()
+            raise
+        self.me, self.owner = me, Owner.from_user(me)
         self._ready.set()
         log.info("connected as user id %s", self.me.id)
 
@@ -150,59 +171,87 @@ class Telegram:
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
         self._touch()
         await self._ready.wait()
-        message = event.message
-        chat_id = event.chat_id
-        for queue in list(self._subscribers.get(chat_id, ())):
-            queue.put_nowait(message)
-        await self._queue_if_tag(message)
+        self._fan_out(event)
+        await self._update_queue(event.message)
 
     async def _on_edited_message(self, event: events.MessageEdited.Event) -> None:
         self._touch()
         await self._ready.wait()
-        await self._queue_if_tag(event.message)
+        self._fan_out(event)
+        await self._update_queue(event.message, edited=True)
+
+    def _fan_out(self, event: Any) -> None:
+        for queue in list(self._subscribers.get(event.chat_id, ())):
+            queue.put_nowait(event.message)
 
     async def _on_user_update(self, event: events.UserUpdate.Event) -> None:
         self._touch()
         if event.typing and event.chat_id is not None and event.user_id is not None:
-            self._typing[(event.chat_id, event.user_id)] = time.monotonic()
+            key = (event.chat_id, event.user_id)
+            self._typing.pop(key, None)  # re-inserted last: the dict stays ordered by time
+            self._typing[key] = time.monotonic()
+            while len(self._typing) > MAX_TYPING_NOTES:
+                del self._typing[next(iter(self._typing))]
 
-    async def _queue_if_tag(self, message: Any) -> None:
+    async def _on_user_name(self, update: types.UpdateUserName) -> None:
+        """The owner changed a username: tags of the new one must count, of the old one must not."""
+        await self._ready.wait()
+        if update.user_id == self.me.id:
+            self.me = await self.client.get_me()
+            self.owner = Owner.from_user(self.me)
+            log.info("the owner's usernames changed")
+
+    async def _update_queue(self, message: Any, *, edited: bool = False) -> None:
         try:
-            if not isinstance(message, types.Message) or message.out or not is_group_message(message):
+            record = await self._tag_record(message)
+            if record is None:
+                if edited and self.store.withdraw_mention(utils.get_peer_id(message.peer_id), message.id):
+                    log.info("mention withdrawn: msg=%s no longer tags the owner", message.id)
                 return
-            if not any(
-                isinstance(e, types.MessageEntityMention | types.MessageEntityMentionName)
-                for e in message.entities or []
-            ):
-                return
-            sender = await message.get_sender()
-            if tag_reason(message, self.owner, sender) is None:
-                return
-            chat = await message.get_chat()
-            forum = bool(getattr(chat, "forum", False))
-            names = usernames(sender) if sender is not None else []
-            record = {
-                "chat_id": utils.get_peer_id(message.peer_id),
-                "message_id": message.id,
-                "topic_id": topic_id(message, forum),
-                "chat_title": display_name(chat),
-                "chat_type": chat_type(chat),
-                "sender_id": message.sender_id,
-                "sender_name": display_name(sender),
-                "sender_username": names[0] if names else None,
-                "date": iso(message.date),
-                "text": (message.message or "")[:4000],
-                "reply_to": reply_to_id(message),
-                "forwarded": message.fwd_from is not None,
-            }
             queue_id = self.store.add_mention(record)
-            if queue_id is not None:
-                log.info("mention queued: queue_id=%s chat=%s msg=%s", queue_id, record["chat_id"], message.id)
-                async with self.mentions_changed:
-                    self.mentions_changed.notify_all()
+            if queue_id is None:
+                if edited:
+                    self.store.update_mention(record["chat_id"], message.id, record["text"])
+                return
+            log.info("mention queued: queue_id=%s chat=%s msg=%s", queue_id, record["chat_id"], message.id)
+            async with self.mentions_changed:
+                self.mentions_changed.notify_all()
         except Exception:
             # Never let one odd message kill the handler; the id is enough to look into it.
             log.exception("mention check failed for message %s", getattr(message, "id", "?"))
+
+    async def _tag_record(self, message: Any) -> dict[str, Any] | None:
+        """The queue entry for a message that tags the owner, None for any other message."""
+        if tag_reason(message, self.owner, None) is None:  # cheap, and without the sender
+            return None
+        # The names are decoration: a tag is not lost because Telegram did not answer in time.
+        sender = await self._or_none(message.get_sender)
+        if tag_reason(message, self.owner, sender) is None:  # a bot
+            return None
+        chat = await self._or_none(message.get_chat)
+        names = usernames(sender) if sender is not None else []
+        return {
+            "chat_id": utils.get_peer_id(message.peer_id),
+            "message_id": message.id,
+            "topic_id": topic_id(message, bool(getattr(chat, "forum", False))),
+            "chat_title": display_name(chat),
+            "chat_type": chat_type(chat),
+            "sender_id": message.sender_id,
+            "sender_name": display_name(sender),
+            "sender_username": names[0] if names else None,
+            "date": iso(message.date),
+            "text": (message.message or "")[:4000],
+            "reply_to": reply_to_id(message),
+            "forwarded": message.fwd_from is not None,
+        }
+
+    @staticmethod
+    async def _or_none(lookup: Any) -> Any:
+        try:
+            return await lookup()
+        except (OSError, ValueError, errors.RPCError) as exc:
+            log.warning("lookup for a tagged message failed: %s", exc)
+            return None
 
     # -- live subscriptions ---------------------------------------------------
 
@@ -250,7 +299,7 @@ class Telegram:
                 return self.me
             m = _PRIVATE_LINK.match(raw)
             if m:
-                ref = int("-100" + m.group(1))
+                ref = utils.get_peer_id(types.PeerChannel(int(m.group(1))))
             elif re.fullmatch(r"-?\d+", raw):
                 ref = int(raw)
             else:
@@ -258,24 +307,29 @@ class Telegram:
                 self._entities[utils.get_peer_id(entity)] = (time.monotonic(), entity)
                 return entity
         if isinstance(ref, int):
-            cached = self._entities.get(ref)
-            if cached and time.monotonic() - cached[0] < ENTITY_TTL_S:
-                return cached[1]
-            try:
-                entity = await self.client.get_entity(ref)
-            except ValueError:
-                # Not in the session's entity cache yet: a dialog sweep fills it.
-                await self.dialogs(force=True)
-                cached = self._entities.get(ref)
-                if cached:
-                    return cached[1]
-                try:
-                    entity = await self.client.get_entity(ref)
-                except ValueError:
-                    raise ChatNotFound(f"no chat with id {ref} among this account's dialogs") from None
-            self._entities[ref] = (time.monotonic(), entity)
+            entity = self._remembered(ref)
+            if entity is None:
+                entity = await self._by_id(ref)
+                self._entities[ref] = (time.monotonic(), entity)
             return entity
         raise ChatNotFound(f"unsupported chat reference: {ref!r}")
+
+    def _remembered(self, chat_id: int) -> Any:
+        at, entity = self._entities.get(chat_id, (0.0, None))
+        return entity if time.monotonic() - at < ENTITY_TTL_S else None
+
+    async def _by_id(self, chat_id: int) -> Any:
+        with contextlib.suppress(ValueError):
+            return await self.client.get_entity(chat_id)
+        # Not in the session's entity cache yet: a dialog sweep fills it.
+        await self.dialogs(force=True)
+        entity = self._remembered(chat_id)
+        if entity is not None:
+            return entity
+        try:
+            return await self.client.get_entity(chat_id)
+        except ValueError:
+            raise ChatNotFound(f"no chat with id {chat_id} among this account's dialogs") from None
 
     async def _by_link_or_username(self, raw: str) -> Any:
         invite = _INVITE_LINK.match(raw)

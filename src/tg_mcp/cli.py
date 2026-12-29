@@ -1,4 +1,4 @@
-"""Command line: serve, login, logout, init, token, launchd."""
+"""Command line: serve, login, logout, init, token, headers, launchd."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import getpass
+import json
 import logging
 import os
 import secrets
@@ -16,9 +17,21 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from telethon import errors
+
 from . import __version__
-from .config import CONFIG_TEMPLATE, Config, ConfigError, ensure_home, load_config, write_env_value, write_private
-from .telegram import NotAuthorized, SessionBusy, SessionLock, make_client
+from .config import (
+    CONFIG_TEMPLATE,
+    Config,
+    ConfigError,
+    ensure_home,
+    load_config,
+    with_http,
+    write_env_value,
+    write_private,
+)
+from .store import Store
+from .telegram import NotAuthorized, SessionBusy, SessionLock, claim_home, make_client
 
 log = logging.getLogger("tg_mcp")
 
@@ -38,11 +51,12 @@ def setup_logging(verbose: bool) -> None:
 
 
 async def serve(cfg: Config, transport: str) -> int:
-    from .http import listen_socket
+    from .http import check_token, listen_socket
 
-    if transport == "http" and not cfg.http_token:
-        raise ConfigError("HTTP transport needs TG_MCP_HTTP_TOKEN; create one with `tg-mcp token`")
-    sock = listen_socket(cfg.http_host, cfg.http_port) if transport == "http" else None
+    sock = None
+    if transport == "http":
+        check_token(cfg)
+        sock = listen_socket(cfg.http_host, cfg.http_port)
     try:
         return await _serve(cfg, transport, sock)
     finally:
@@ -55,18 +69,18 @@ async def _serve(cfg: Config, transport: str, sock) -> int:
 
     from .http import build_http_app
     from .server import App, build_server
-    from .store import Store
     from .telegram import Telegram
 
     ensure_home(cfg.home)
     lock = SessionLock(cfg.lock_path)
     lock.acquire()
     store = Store(cfg.state_db)
-    tg = Telegram(cfg, store)
+    app = None
     exit_code = 0
     try:
-        await tg.start()
+        tg = Telegram(cfg, store)
         app = App(cfg, store, tg, transport)
+        await tg.start()
         server = build_server(app)
         uv: uvicorn.Server | None = None
         if transport == "http":
@@ -95,9 +109,11 @@ async def _serve(cfg: Config, transport: str, sock) -> int:
             await runner
         lost.cancel()
     finally:
-        await tg.stop()
+        if app is not None:
+            await app.close()
+            await app.tg.stop()
         store.close()
-        lock.release()
+        lock.close()
     return exit_code
 
 
@@ -123,8 +139,6 @@ async def _ask(prompt: str, secret: bool = False) -> str:
 
 async def _password_step(client) -> bool:
     """Two-step verification: the account's cloud password, typed by the owner."""
-    from telethon import errors
-
     for _ in range(3):
         password = await _ask("Two-step verification password: ", secret=True)
         try:
@@ -136,19 +150,17 @@ async def _password_step(client) -> bool:
 
 
 async def _qr_login(client, wait_s: int) -> bool:
-    from telethon import errors
-
     qr = await client.qr_login()
     print("Scan this code in Telegram on your phone: Settings > Devices > Link Desktop Device.\n")
     deadline = time.monotonic() + wait_s
     while True:
         print_qr(qr.url)
-        wait = max(5.0, (qr.expires.timestamp() - time.time()))
+        code_life = max(1.0, qr.expires.timestamp() - time.time())
         try:
-            await qr.wait(timeout=wait)
+            await qr.wait(timeout=min(code_life, max(0.0, deadline - time.monotonic())))
             return True
         except TimeoutError:
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 print("Timed out waiting for the scan. Run `tg-mcp login` again.")
                 return False
             await qr.recreate()
@@ -159,8 +171,6 @@ async def _qr_login(client, wait_s: int) -> bool:
 
 async def _phone_login(client) -> bool:
     """Phone number, then the code Telegram sends, then the cloud password if the account has one."""
-    from telethon import errors
-
     phone = await _ask("Phone number in international format (starting with +): ")
     try:
         sent = await client.send_code_request(phone)
@@ -194,44 +204,53 @@ async def _phone_login(client) -> bool:
 
 async def login(cfg: Config, wait_s: int = 300, phone: bool = False) -> int:
     ensure_home(cfg.home)
-    lock = SessionLock(cfg.lock_path)
-    lock.acquire()
-    client = make_client(cfg)
-    try:
-        await client.connect()
-        if await client.is_user_authorized():
+    with contextlib.closing(SessionLock(cfg.lock_path)) as lock, contextlib.closing(Store(cfg.state_db)) as store:
+        lock.acquire()
+        client = make_client(cfg)
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                claim_home(cfg, store, me)
+                print(f"Already logged in (user id {me.id}).")
+                print("Another account needs a folder of its own: tg-mcp --home <folder> init, then login.")
+                return 0
+            if not await (_phone_login(client) if phone else _qr_login(client, wait_s)):
+                return 1
             me = await client.get_me()
-            print(f"Already logged in (user id {me.id}). Use `tg-mcp logout` first to switch accounts.")
+            try:
+                claim_home(cfg, store, me)
+            except ConfigError:
+                await client.log_out()  # the session made a moment ago; nothing uses it
+                raise
+            print(f"Logged in (user id {me.id}). Session saved to {cfg.session_path} (mode 600).")
             return 0
-        ok = await (_phone_login(client) if phone else _qr_login(client, wait_s))
-        if not ok:
-            return 1
-        me = await client.get_me()
-        print(f"Logged in (user id {me.id}). Session saved to {cfg.session_path} (mode 600).")
-        return 0
-    finally:
-        await client.disconnect()
-        if cfg.session_path.exists():
-            os.chmod(cfg.session_path, 0o600)
-        lock.release()
+        finally:
+            await client.disconnect()
+            if cfg.session_path.exists():
+                os.chmod(cfg.session_path, 0o600)
 
 
 async def logout(cfg: Config) -> int:
-    lock = SessionLock(cfg.lock_path)
-    lock.acquire()
-    client = make_client(cfg)
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            print("Not logged in.")
-            return 0
-        await client.log_out()
-        print("Logged out; the session is revoked on Telegram's side.")
+    if not cfg.session_path.exists():
+        print("Not logged in.")
         return 0
-    finally:
-        with contextlib.suppress(Exception):
-            await client.disconnect()
-        lock.release()
+    with contextlib.closing(SessionLock(cfg.lock_path)) as lock:
+        lock.acquire()
+        client = make_client(cfg)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                print("Not logged in.")
+                return 0
+            if not await client.log_out():
+                print("Telegram did not confirm the logout. End the session in a Telegram app: Settings > Devices.")
+                return 1
+            print("Logged out; the session is revoked on Telegram's side.")
+            return 0
+        finally:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
 
 
 # ---------------------------------------------------------------- setup helpers
@@ -257,15 +276,33 @@ def init(cfg: Config) -> int:
 def token(cfg: Config, rotate: bool, show: bool) -> int:
     ensure_home(cfg.home)
     if cfg.http_token and not rotate:
-        print(f"TG_MCP_HTTP_TOKEN already set in {cfg.env_path} or the environment (use --rotate to replace).")
+        print(f"TG_MCP_HTTP_TOKEN is already set, in {cfg.env_path} or the environment (--rotate replaces it).")
         value = cfg.http_token
+    elif os.environ.get("TG_MCP_HTTP_TOKEN"):
+        raise ConfigError("TG_MCP_HTTP_TOKEN is set in the environment, which wins over .env; change it there")
     else:
         value = secrets.token_urlsafe(32)
         write_env_value(cfg.env_path, "TG_MCP_HTTP_TOKEN", value)
-        print(f"wrote a new TG_MCP_HTTP_TOKEN to {cfg.env_path}")
+        print(f"Wrote a new TG_MCP_HTTP_TOKEN to {cfg.env_path}.")
+        if cfg.http_token:
+            print("Restart the server and give its clients the new token; the old one works until then.")
     if show:
         print(value)
     return 0
+
+
+def headers(cfg: Config) -> int:
+    """For clients that ask a command for HTTP headers (headersHelper in Claude Code)."""
+    from .http import check_token
+
+    print(json.dumps({"Authorization": f"Bearer {check_token(cfg)}"}))
+    return 0
+
+
+def own_program() -> str:
+    """The tg-mcp command of this very installation, not of another one earlier on PATH."""
+    beside = Path(sys.executable).with_name("tg-mcp")
+    return str(beside) if beside.exists() else shutil.which("tg-mcp") or str(Path(sys.argv[0]).resolve())
 
 
 def launchd_plist(cfg: Config, label: str, program: str) -> str:
@@ -306,15 +343,19 @@ def launchd_plist(cfg: Config, label: str, program: str) -> str:
 
 
 def launchd(cfg: Config, label: str, write: bool) -> int:
-    program = shutil.which("tg-mcp") or str(Path(sys.argv[0]).resolve())
-    plist = launchd_plist(cfg, label, program)
+    if sys.platform != "darwin":
+        raise ConfigError("launchd exists only on macOS; elsewhere run `tg-mcp serve --transport http` as a service")
+    plist = launchd_plist(cfg, label, own_program())
     if not write:
         sys.stdout.write(plist)
         return 0
     target = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(plist, encoding="utf-8")
-    print(f"wrote {target}\nstart it with:\n  launchctl bootstrap gui/$(id -u) {target}")
+    print(f"wrote {target}")
+    print(f"start: launchctl bootstrap gui/$(id -u) '{target}'")
+    print(f"stop:  launchctl bootout gui/$(id -u)/{label}")
+    print(f"log:   {cfg.home / 'server.log'}")
     return 0
 
 
@@ -322,6 +363,9 @@ def launchd(cfg: Config, label: str, write: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if os.name == "nt":
+        print("tg-mcp: runs on macOS and Linux only; on Windows use it inside WSL", file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(prog="tg-mcp", description="MCP server for a personal Telegram account")
     parser.add_argument("--home", help="settings folder (default: $TG_MCP_HOME or ~/.config/tg-mcp)")
     parser.add_argument("-v", "--verbose", action="store_true")
@@ -339,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     p_token = sub.add_parser("token", help="create the HTTP bearer token")
     p_token.add_argument("--rotate", action="store_true", help="replace an existing token")
     p_token.add_argument("--show", action="store_true", help="print the token")
+    sub.add_parser("headers", help="print the HTTP Authorization header as JSON, for a client's headers helper")
     p_launchd = sub.add_parser("launchd", help="print or write a macOS launchd agent for the HTTP server")
     p_launchd.add_argument("--label", default="io.github.tg-mcp")
     p_launchd.add_argument("--write", action="store_true", help="write it to ~/Library/LaunchAgents")
@@ -348,10 +393,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         cfg = load_config(Path(args.home) if args.home else None)
         if args.command == "serve":
-            if args.host or args.port:
-                from dataclasses import replace
-
-                cfg = replace(cfg, http_host=args.host or cfg.http_host, http_port=args.port or cfg.http_port)
+            cfg = with_http(cfg, args.host, args.port)
             return asyncio.run(serve(cfg, args.transport))
         if args.command == "login":
             return asyncio.run(login(cfg, args.wait, args.phone))
@@ -361,14 +403,37 @@ def main(argv: list[str] | None = None) -> int:
             return init(cfg)
         if args.command == "token":
             return token(cfg, args.rotate, args.show)
+        if args.command == "headers":
+            return headers(cfg)
         if args.command == "launchd":
             return launchd(cfg, args.label, args.write)
-    except (ConfigError, SessionBusy, NotAuthorized) as exc:
-        print(f"tg-mcp: {exc}", file=sys.stderr)
-        return 2
     except KeyboardInterrupt:
         return 130
+    except Exception as exc:
+        problem = explain(exc)
+        if problem is None:
+            raise
+        print(f"tg-mcp: {problem}", file=sys.stderr)
+        return 2
     return 1
+
+
+def explain(exc: Exception) -> str | None:
+    """One line about a failure the person at the terminal can do something about; None for a bug."""
+    match exc:
+        case ConfigError() | SessionBusy() | NotAuthorized():
+            return str(exc)
+        case errors.ApiIdInvalidError():
+            return "Telegram does not know this TG_API_ID / TG_API_HASH pair; copy both from https://my.telegram.org"
+        case errors.FloodWaitError():
+            return f"Telegram asks to wait {exc.seconds} s before trying again"
+        case errors.RPCError():
+            return f"Telegram refused: {type(exc).__name__} ({exc.message})"
+        case EOFError():
+            return "this command asks questions; run it in a terminal"
+        case OSError():
+            return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 if __name__ == "__main__":

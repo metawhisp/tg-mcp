@@ -66,3 +66,32 @@ def test_transcript_cache(tmp_path):
     got = store.get_transcript(1, 2, "m")
     assert got["text"] == "hello" and got["language"] == "en"
     assert store.get_transcript(1, 2, "other-model") is None
+
+
+def test_a_folder_belongs_to_the_first_account_that_uses_it(tmp_path):
+    store = Store(tmp_path / "state.db")
+    assert store.claim(1000) == 1000
+    store.close()
+    again = Store(tmp_path / "state.db")
+    assert again.claim(1000) == 1000
+    assert again.claim(2000) == 1000  # the caller compares and refuses
+    assert again.owner() == 1000
+
+
+def test_an_edited_tag_is_updated_until_it_is_handled(tmp_path):
+    store = Store(tmp_path / "state.db")
+    store.add_mention(record(10))
+    assert store.update_mention(-100777, 10, "@owner_name never mind")
+    assert store.mentions()[0]["text"] == "@owner_name never mind"
+    assert not store.update_mention(-100777, 99, "x")
+    store.ack(up_to=100)
+    assert not store.update_mention(-100777, 10, "later")
+
+
+def test_a_removed_tag_leaves_the_queue_unless_handled(tmp_path):
+    store = Store(tmp_path / "state.db")
+    store.add_mention(record(10))
+    store.add_mention(record(11))
+    store.ack(ids=[2])
+    assert store.withdraw_mention(-100777, 10) and not store.withdraw_mention(-100777, 11)
+    assert [r["message_id"] for r in store.mentions(include_acked=True)] == [11]

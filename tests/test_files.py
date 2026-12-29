@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image
+from telethon.tl import types
 from test_server import make_app, payload
 
 from tg_mcp import media
@@ -116,7 +117,7 @@ async def test_view_media_reads_no_more_than_the_limit(monkeypatch):
 
 def file_message(name="a.bin", size=None, ext=".bin"):
     f = SimpleNamespace(name=name, size=size, ext=ext, mime_type="application/octet-stream")
-    return SimpleNamespace(media=True, file=f)
+    return SimpleNamespace(media=True, file=f, peer_id=types.PeerUser(1000))
 
 
 async def download(app, tg, message, sender):

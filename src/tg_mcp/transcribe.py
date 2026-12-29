@@ -3,21 +3,32 @@
 Engine: mlx-whisper (Apple MLX, runs on the Apple-silicon GPU) with
 whisper-large-v3-turbo by default. Audio never leaves the machine. Install
 with the ``voice`` extra; ffmpeg must be on PATH to decode Telegram's OGG/Opus.
-Results are cached in SQLite per (chat, message, model).
+Results are cached in SQLite.
+
+The file comes from a stranger, so ffmpeg gets it with a time limit and may open
+only plain media files, not playlists that name other files and addresses.
 """
 
 from __future__ import annotations
 
+import array
 import asyncio
 import importlib.util
-import os
 import shutil
+import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from .config import Config
 from .guard import private_dir
+from .media import download
 from .store import Store
+
+RATE = 16_000  # samples per second, what whisper works with
+DECODE_TIMEOUT_S = 300
+CONTAINERS = "ogg,mov,mp4,m4a,3gp,matroska,webm,mp3,wav,flac,aac,amr,aiff,caf"
 
 
 class TranscribeError(Exception):
@@ -37,40 +48,67 @@ def is_transcribable(message: Any) -> bool:
     return bool(message.voice or message.video_note or message.audio or (message.video and message.file))
 
 
+def decode(path: Path, seconds: int) -> tuple[array.array, bool]:
+    """The first ``seconds`` of a media file as 16-bit mono samples, and whether there was more."""
+    command = ["ffmpeg", "-nostdin", "-v", "error"]
+    command += ["-protocol_whitelist", "file", "-format_whitelist", CONTAINERS, "-i", f"file:{path}"]
+    command += ["-t", str(seconds + 1), "-vn", "-ac", "1", "-ar", str(RATE), "-f", "s16le", "pipe:1"]
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=DECODE_TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        raise TranscribeError(f"decoding took longer than {DECODE_TIMEOUT_S} s") from None
+    samples = array.array("h", done.stdout[: len(done.stdout) // 2 * 2])
+    if done.returncode or not samples:
+        raise TranscribeError("this file is not audio that ffmpeg can decode")
+    limit = seconds * RATE
+    return samples[:limit], len(samples) > limit
+
+
 class Transcriber:
     def __init__(self, cfg: Config, store: Store):
         self.cfg = cfg
         self.store = store
-        self._lock = asyncio.Lock()
+        # One worker: a run takes the whole GPU, and one whose caller gave up still has to finish.
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="transcribe")
+
+    def close(self) -> None:
+        self._worker.shutdown(wait=False, cancel_futures=True)
 
     async def transcribe(self, client: Any, chat_id: int, message: Any) -> dict[str, Any]:
         if not is_transcribable(message):
             raise TranscribeError("this message has no voice, video note or audio")
-        model = self.cfg.transcribe_model
-        cached = self.store.get_transcript(chat_id, message.id, model)
-        if cached:
-            return {**cached, "model": model, "cached": True}
-        problem = engine_problem()
-        if problem:
-            raise TranscribeError(problem)
-        private_dir(self.cfg.tmp_dir)
-        async with self._lock:  # one model run at a time; it uses the whole GPU
+        model, minutes = self.cfg.transcribe_model, self.cfg.transcribe_max_minutes
+        # Everything the text depends on.
+        key = f"{model} language={self.cfg.transcribe_language or 'auto'} minutes={minutes}"
+        cached = self.store.get_transcript(chat_id, message.id, key)
+        if cached is None:
+            problem = engine_problem()
+            if problem:
+                raise TranscribeError(problem)
+            private_dir(self.cfg.tmp_dir)
             with tempfile.TemporaryDirectory(dir=self.cfg.tmp_dir) as tmp:
-                path = await client.download_media(message, file=os.path.join(tmp, "audio"))
-                if not path:
-                    raise TranscribeError("Telegram returned no data for this media")
-                result = await asyncio.to_thread(self._run, path)
-        text = (result.get("text") or "").strip()
-        language = result.get("language")
-        duration = message.file.duration if message.file else None
-        self.store.put_transcript(chat_id, message.id, model, text, language, duration)
-        return {"text": text, "language": language, "duration": duration, "model": model, "cached": False}
+                path = Path(tmp) / "audio"
+                await download(client, message, path, self.cfg.max_download_mb)
+                result = await asyncio.get_running_loop().run_in_executor(self._worker, self._run, path, minutes * 60)
+            text, language = (result.get("text") or "").strip(), result.get("language")
+            duration = message.file.duration
+            self.store.put_transcript(chat_id, message.id, key, text, language, duration)
+        out = cached or {"text": text, "language": language, "duration": duration}
+        out = {**out, "model": model, "cached": cached is not None}
+        if (out["duration"] or 0) > minutes * 60:
+            out["note"] = f"only the first {minutes} minutes (transcribe.max_minutes)"
+        return out
 
-    def _run(self, path: str) -> dict[str, Any]:
+    def _run(self, path: Path, seconds: int) -> dict[str, Any]:
+        audio, _ = decode(path, seconds)
+        return self._model(audio)
+
+    def _model(self, audio: array.array) -> dict[str, Any]:
         import mlx_whisper  # optional dependency, imported only when used
+        import numpy as np
 
         return mlx_whisper.transcribe(
-            path,
+            np.frombuffer(audio, np.int16).astype(np.float32) / 32768.0,
             path_or_hf_repo=self.cfg.transcribe_model,
             language=self.cfg.transcribe_language,
             verbose=None,

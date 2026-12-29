@@ -21,6 +21,7 @@ from tg_mcp.telegram import ChatNotFound
 READ_TOOLS = {
     "get_me",
     "find_chat",
+    "list_chats",
     "get_chat",
     "read_messages",
     "search",
@@ -60,6 +61,16 @@ class FakeClient:
             return [self.messages.get(i) for i in ids]
         return self.messages.get(ids)
 
+    async def iter_messages(self, entity, *, limit=None, min_id=0, reverse=False, **kw):
+        assert reverse, "history after a cursor is read forwards"
+        self.iterated = {"limit": limit, "min_id": min_id, **kw}
+        found = sorted(i for i in self.messages if i > min_id)
+        for i in found[:limit]:
+            yield self.messages[i]
+
+    async def delete_messages(self, entity, ids, revoke=True):
+        self.sent.append(("delete", ids, revoke))
+
     async def edit_message(self, entity, msg, text, **kw):
         self.sent.append(("edit", msg.id, text))
 
@@ -77,6 +88,8 @@ class FakeTG:
         self.client = FakeClient()
         self.mentions_changed = asyncio.Condition()
         friend = make_user(OTHER_ID, username="friend")
+        self.queues = []
+        self.dialog_list = []
         self.by_ref = {"me": self.me, OWNER_ID: self.me, "@friend": friend, OTHER_ID: friend}
 
     async def resolve(self, ref):
@@ -84,6 +97,19 @@ class FakeTG:
         if key not in self.by_ref:
             raise ChatNotFound(f"no chat {ref!r}")
         return self.by_ref[key]
+
+    async def dialogs(self, *, force=False):
+        return self.dialog_list
+
+    def subscribe(self, chat_id):
+        self.queues.append(asyncio.Queue())
+        return self.queues[-1]
+
+    def unsubscribe(self, chat_id, queue):
+        self.queues.remove(queue)
+
+    def typing_recent(self, chat_id, user_id):
+        return False
 
     async def resolve_id(self, ref):
         return utils.get_peer_id(await self.resolve(ref))
@@ -104,6 +130,15 @@ def make_app(tmp_path, level: Access, send_to=("me",), **settings):
 
 def payload(result):
     return json.loads(result.content[0].text)
+
+
+def journal(app):
+    """The journal as one entry per operation: the outcome merged over the attempt."""
+    entries: dict[str, dict] = {}
+    for n, line in enumerate(app.cfg.audit_path.read_text().splitlines()):
+        record = json.loads(line)
+        entries.setdefault(record.get("op", n), {}).update(record)
+    return list(entries.values())
 
 
 @pytest.mark.parametrize(
@@ -127,8 +162,8 @@ async def test_send_outside_send_list_is_refused_and_journaled(tmp_path):
     with pytest.raises(ToolError, match=r"not in access\.send_to"):
         await server.call_tool("send_message", {"chat": "@friend", "text": "hi"})
     assert tg.client.sent == []
-    line = json.loads(app.cfg.audit_path.read_text().splitlines()[-1])
-    assert line["ok"] is False and line["chat_id"] == OTHER_ID and line["denied"]
+    line = journal(app)[-1]
+    assert line["ok"] is False and line["chat_id"] == OTHER_ID and "send_to" in line["refused"]
 
 
 async def test_send_to_saved_messages_returns_message_id(tmp_path):
@@ -138,7 +173,7 @@ async def test_send_to_saved_messages_returns_message_id(tmp_path):
     assert out == {"chat_id": OWNER_ID, "message_id": 501, "date": None}
     chat_id, text, kw = tg.client.sent[0]
     assert (chat_id, text, kw["parse_mode"], kw["silent"]) == (OWNER_ID, "test", None, True)
-    line = json.loads(app.cfg.audit_path.read_text().splitlines()[-1])
+    line = journal(app)[-1]
     assert line["ok"] is True and line["text"] == "test" and line["result"]["message_id"] == 501
 
 
@@ -219,5 +254,5 @@ async def test_a_call_the_client_gave_up_on_is_journaled(tmp_path):
     call.cancel()
     with pytest.raises(asyncio.CancelledError):
         await call
-    line = json.loads(app.cfg.audit_path.read_text().splitlines()[-1])
+    line = journal(app)[-1]
     assert line["ok"] is False and "outcome unknown" in line["error"] and line["text"] == "hi"
