@@ -22,7 +22,13 @@ needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg
 
 def voice(mid=1, size=1000, duration=5):
     return SimpleNamespace(
-        id=mid, voice=True, video_note=None, audio=None, video=None, file=SimpleNamespace(size=size, duration=duration)
+        id=mid,
+        voice=True,
+        video_note=None,
+        audio=None,
+        video=None,
+        document=SimpleNamespace(id=900 + mid),
+        file=SimpleNamespace(size=size, duration=duration),
     )
 
 
@@ -127,3 +133,18 @@ def test_a_playlist_posing_as_a_voice_message_is_refused(tmp_path):
     path.write_text("ffconcat version 1.0\nfile secret.ts\n")
     with pytest.raises(TranscribeError, match="not audio"):
         decode(path, 10)
+
+
+async def test_another_recording_in_the_same_message_is_transcribed_again(transcriber):
+    t = transcriber()
+    for document_id, cached in ((1, False), (1, True), (2, False)):
+        message = voice()
+        message.document = SimpleNamespace(id=document_id)
+        assert (await t.transcribe(Client(), 5, message))["cached"] is cached
+
+
+async def test_a_cut_recording_is_reported_whatever_length_was_announced(transcriber, monkeypatch):
+    t = transcriber(transcribe_max_minutes=1)
+    monkeypatch.setattr(transcribe, "decode", lambda path, seconds: ([0.0], True))
+    for _ in range(2):  # fresh, then cached
+        assert "first 1 minutes" in (await t.transcribe(Client(), 5, voice(duration=None)))["note"]

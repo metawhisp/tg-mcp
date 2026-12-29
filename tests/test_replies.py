@@ -130,3 +130,18 @@ async def test_the_cursor_moves_to_the_last_returned_message():
     res = await run(asyncio.Queue(), existing=[msg(101), msg(105)])
     assert res.next_after_id == 105 and not res.more
     assert (await run(asyncio.Queue(), timeout=0.1)).next_after_id == 100
+
+
+async def test_a_partial_read_still_takes_the_edits_that_came_meanwhile():
+    q: asyncio.Queue = asyncio.Queue()
+    q.put_nowait(msg(101, text="new", edited=5))
+    q.put_nowait(msg(150, text="later"))  # past the cursor: the next call reads it
+    res = await run(q, existing=[msg(101, text="old"), msg(102)], partial=True)
+    assert [(m.id, m.message) for m in res.messages] == [(101, "new"), (102, "")] and res.next_after_id == 102
+
+
+async def test_the_second_of_two_edits_within_a_second_wins():
+    q: asyncio.Queue = asyncio.Queue()
+    for text in ("one", "two"):
+        q.put_nowait(msg(101, text=text, edited=5))
+    assert [m.message for m in (await run(q)).messages] == ["two"]

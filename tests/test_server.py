@@ -72,7 +72,7 @@ class FakeClient:
         self.sent.append(("delete", ids, revoke))
 
     async def edit_message(self, entity, msg, text, **kw):
-        self.sent.append(("edit", msg.id, text))
+        self.sent.append(("edit", msg, text))
 
     async def __call__(self, request):
         self.requests.append(request)

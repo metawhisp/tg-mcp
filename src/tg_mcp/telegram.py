@@ -13,12 +13,13 @@ reply settle logic.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import platform
 import re
 import time
+import weakref
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -33,6 +34,7 @@ from .store import Store, utcnow
 
 log = logging.getLogger("tg_mcp.telegram")
 
+FLOOD_SLEEP_S = 60  # Telethon sits out rate limits up to this long by itself
 TYPING_FRESH_S = 6.0
 MAX_TYPING_NOTES = 1000
 ENTITY_TTL_S = 600.0
@@ -97,7 +99,7 @@ def make_client(cfg: Config, *, retry_forever: bool = False) -> TelegramClient:
         device_model="tg-mcp",
         system_version=f"{platform.system()} {platform.release()}",
         app_version=__version__,
-        flood_sleep_threshold=60,
+        flood_sleep_threshold=FLOOD_SLEEP_S,
         connection_retries=-1 if retry_forever else 5,
         retry_delay=5,
         auto_reconnect=True,
@@ -114,6 +116,18 @@ def claim_home(cfg: Config, store: Store, me: types.User) -> None:
         )
 
 
+async def messages_by_owner(client: TelegramClient, entity: Any, me_id: int, **kwargs: Any) -> AsyncIterator[Any]:
+    """The owner's messages in a chat, newest first; ``kwargs`` as for ``iter_messages``.
+
+    Telegram cannot filter a private chat by sender, and Telethon's own filter gives up at the
+    first page without a match, so there everything is read and sorted out here.
+    """
+    private = isinstance(entity, types.User)
+    async for message in client.iter_messages(entity, from_user=None if private else "me", **kwargs):
+        if not private or message.sender_id == me_id:
+            yield message
+
+
 class Telegram:
     def __init__(self, cfg: Config, store: Store, client: TelegramClient | None = None):
         self.cfg = cfg
@@ -127,6 +141,7 @@ class Telegram:
         self._ready = asyncio.Event()
         self._subscribers: dict[int, set[asyncio.Queue]] = {}
         self._typing: dict[tuple[int, int], float] = {}
+        self._queue_locks: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = weakref.WeakValueDictionary()
         self._entities: dict[int, tuple[float, Any]] = {}
         self._dialogs: list[Any] = []
         self._dialogs_at = 0.0
@@ -202,6 +217,13 @@ class Telegram:
             log.info("the owner's usernames changed")
 
     async def _update_queue(self, message: Any, *, edited: bool = False) -> None:
+        # Telethon runs handlers side by side: an edit must not overtake the message it changes.
+        key = (utils.get_peer_id(message.peer_id), message.id)
+        lock = self._queue_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            await self._update_queue_in_order(message, edited)
+
+    async def _update_queue_in_order(self, message: Any, edited: bool) -> None:
         try:
             record = await self._tag_record(message)
             if record is None:
@@ -319,17 +341,23 @@ class Telegram:
         return entity if time.monotonic() - at < ENTITY_TTL_S else None
 
     async def _by_id(self, chat_id: int) -> Any:
-        with contextlib.suppress(ValueError):
-            return await self.client.get_entity(chat_id)
-        # Not in the session's entity cache yet: a dialog sweep fills it.
-        await self.dialogs(force=True)
-        entity = self._remembered(chat_id)
-        if entity is not None:
-            return entity
+        entity = await self._known_to_telethon(chat_id)
+        if entity is None:
+            # Not in the session's entity cache yet: a dialog sweep fills it.
+            await self.dialogs(force=True)
+            entity = self._remembered(chat_id) or await self._known_to_telethon(chat_id)
+        if entity is None:
+            raise ChatNotFound(f"no chat with id {chat_id} among this account's dialogs")
+        return entity
+
+    async def _known_to_telethon(self, chat_id: int) -> Any:
+        """Telethon's cache is keyed by the bare number, which a person and a channel can share,
+        so what it finds counts only if it is the chat that was asked for."""
         try:
-            return await self.client.get_entity(chat_id)
+            entity = await self.client.get_entity(chat_id)
         except ValueError:
-            raise ChatNotFound(f"no chat with id {chat_id} among this account's dialogs") from None
+            return None
+        return entity if utils.get_peer_id(entity) == chat_id else None
 
     async def _by_link_or_username(self, raw: str) -> Any:
         invite = _INVITE_LINK.match(raw)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -135,3 +136,23 @@ async def test_typing_notes_do_not_pile_up(tg):
     for user in range(5000):
         await tg._on_user_update(SimpleNamespace(typing=True, chat_id=1, user_id=user))
     assert len(tg._typing) <= 1000
+
+
+async def test_an_edit_that_overtakes_its_message_still_withdraws_the_tag(tg):
+    """Telethon runs handlers side by side, and the first one waits for the sender's name."""
+    asked, answer = asyncio.Event(), asyncio.Event()
+    original, edited = tagged(), tagged("never mind")
+
+    async def slow_sender():
+        asked.set()
+        await answer.wait()
+        return make_user(2000)
+
+    original.message.get_sender = slow_sender
+    first = asyncio.create_task(tg._on_new_message(original))
+    await asked.wait()
+    second = asyncio.create_task(tg._on_edited_message(edited))
+    await asyncio.sleep(0.05)
+    answer.set()
+    await asyncio.gather(first, second)
+    assert tg.store.mentions() == []

@@ -15,6 +15,7 @@ import socket
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from starlette.middleware.cors import CORSMiddleware
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .config import Config, ConfigError
@@ -99,4 +100,14 @@ def build_http_app(server: MCPServer, cfg: Config) -> ASGIApp:
         transport_security=security_settings(cfg),
         host=cfg.http_host,
     )
-    return BearerAuth(inner, token)
+    app: ASGIApp = BearerAuth(inner, token)
+    if cfg.allowed_origins:
+        # Outside the token check: a browser asks for permission first, without the token.
+        app = CORSMiddleware(
+            app,
+            allow_origins=cfg.allowed_origins,
+            allow_methods=["GET", "POST", "DELETE"],
+            allow_headers=["*"],
+            expose_headers=["mcp-session-id"],
+        )
+    return app

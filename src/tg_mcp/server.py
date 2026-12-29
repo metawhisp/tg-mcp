@@ -10,6 +10,7 @@ import functools
 import itertools
 import json
 import logging
+import sqlite3
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -35,7 +36,7 @@ from .serialize import chat_brief, display_name, has_login_codes, iso, message_d
 from .serialize import topic_id as topic_of
 from .store import Store
 from .style import profile as style_profile_of
-from .telegram import SELF_REFS, ChatNotFound, Telegram
+from .telegram import FLOOD_SLEEP_S, SELF_REFS, ChatNotFound, Telegram, messages_by_owner
 from .transcribe import TranscribeError, Transcriber, engine_problem
 
 log = logging.getLogger("tg_mcp.server")
@@ -47,9 +48,11 @@ MAX_GROUP_ABOUT = 255
 MAX_INVITES = 20  # per call; mass invitations get the account limited by Telegram
 MAX_ANSWER = 40_000  # characters of messages in one answer; clients cut or refuse much longer ones
 MAX_SCAN = 1000  # messages of history one wait_for_reply call reads
+MAX_STYLE_SCAN = 20_000  # messages of a chat style_profile looks through
 KEEP_EXPORTS = 20  # finished exports remembered for status
 HEARTBEAT_S = 30.0  # clients drop a call that stays silent for minutes
-SCHEDULE_LEAD = timedelta(seconds=15)  # closer than about 10 s Telegram sends at once
+# Closer than about 10 s Telegram sends at once, and Telethon may sit out a rate limit first.
+SCHEDULE_LEAD = timedelta(seconds=FLOOD_SLEEP_S + 30)
 
 Chat = Annotated[
     str | int,
@@ -69,6 +72,11 @@ AdminRight = Literal[
 TopicId = Annotated[int | None, Field(description="Forum topic id (see list_topics); omit outside forums")]
 
 NEEDS_LINK = "their privacy settings do not let you add them; give them an invite link (create_invite_link)"
+NEEDS_PREMIUM = "they can be added only from an account with Telegram Premium"
+NO_MESSAGES = (
+    "their privacy settings do not let you add them, and without Telegram Premium "
+    "the link cannot be sent to them in Telegram either; reach them another way"
+)
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 LOCAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -430,12 +438,41 @@ def build_server(app: App) -> MCPServer:
                 items.append(as_dict(m, bool(getattr(ent, "forum", False)), chat=brief))
             return found_messages({}, items)
         entity = await tg.resolve(chat)
-        msgs = await app.client.get_messages(
-            entity, search=query, limit=limit, from_user="me" if from_me else None, reply_to=topic_id
-        )
+        if topic_id is not None:
+            msgs = await search_topic(entity, topic_id, query, limit, from_me)
+        elif from_me:
+            msgs = []
+            async for m in messages_by_owner(app.client, entity, me_id(), search=query):
+                msgs.append(m)
+                if len(msgs) >= limit:
+                    break
+        else:
+            msgs = await app.client.get_messages(entity, search=query, limit=limit)
         forum = await forum_of(entity)
         items = [as_dict(m, forum) for m in msgs if not has_login_codes(m)]
         return found_messages({"chat": chat_brief(entity, me_id())}, items)
+
+    async def search_topic(entity: Any, topic_id: int, query: str, limit: int, from_me: bool) -> list[Any]:
+        """Telethon has no call for this: given a topic, its get_messages ignores the query."""
+        found = await app.client(
+            functions.messages.SearchRequest(
+                peer=entity,
+                q=query,
+                filter=types.InputMessagesFilterEmpty(),
+                min_date=None,
+                max_date=None,
+                offset_id=0,
+                add_offset=0,
+                limit=limit,
+                max_id=0,
+                min_id=0,
+                hash=0,
+                from_id=types.InputPeerSelf() if from_me else None,
+                top_msg_id=topic_id,
+            )
+        )
+        ids = [m.id for m in found.messages]
+        return [m for m in await app.client.get_messages(entity, ids=ids) if m] if ids else []
 
     def found_messages(out: dict[str, Any], items: list[dict[str, Any]]) -> CallToolResult:
         out["messages"] = fit(items)
@@ -499,7 +536,8 @@ def build_server(app: App) -> MCPServer:
         """Owner @-tags from groups, from the persistent queue. Returns at once while unacknowledged
         tags exist; otherwise waits for a new one. Call ack_mentions after handling them.
         Only real tags count: an @username or text mention of the owner. Replies without @,
-        private chats, channels, bots and the owner's own messages never enter the queue."""
+        private chats, channels, bots and the owner's own messages are left out. If sender_name
+        is null, Telegram did not say who wrote the tag, and it may be a bot."""
         deadline = time.monotonic() + timeout
         cond = tg.mentions_changed
         async with heartbeat(ctx), cond:
@@ -584,9 +622,11 @@ def build_server(app: App) -> MCPServer:
 
         async def fetch_existing() -> tuple[list[Any], bool]:
             """History after the cursor, oldest first, so that a long backlog comes in parts."""
-            history = app.client.iter_messages(entity, min_id=after_id, reverse=True, limit=MAX_SCAN, reply_to=topic_id)
+            history = app.client.iter_messages(
+                entity, min_id=after_id, reverse=True, limit=MAX_SCAN + 1, reply_to=topic_id
+            )
             found = [m async for m in history]
-            return found, len(found) >= MAX_SCAN
+            return found[:MAX_SCAN], len(found) > MAX_SCAN
 
         queue = tg.subscribe(chat_id)
         try:
@@ -666,6 +706,7 @@ def build_server(app: App) -> MCPServer:
 
     @add(READ)
     async def style_profile(
+        ctx: Context,
         chat: Chat,
         messages: Annotated[
             int, Field(ge=200, le=3000, description="How many of the owner's latest messages to use")
@@ -677,13 +718,14 @@ def build_server(app: App) -> MCPServer:
         entity = await tg.resolve(chat)
         items: list[tuple[str, datetime]] = []
         scanned = 0
-        async for m in app.client.iter_messages(entity, from_user="me"):
-            scanned += 1
-            if not isinstance(m, types.Message) or m.fwd_from is not None or not (m.message or "").strip():
-                continue
-            items.append((m.message, m.date))
-            if len(items) >= messages:
-                break
+        async with heartbeat(ctx):
+            async for m in messages_by_owner(app.client, entity, me_id(), limit=MAX_STYLE_SCAN):
+                scanned += 1
+                if not isinstance(m, types.Message) or m.fwd_from is not None or not (m.message or "").strip():
+                    continue
+                items.append((m.message, m.date))
+                if len(items) >= messages:
+                    break
         return reply(
             {
                 "chat": chat_brief(entity, me_id()),
@@ -747,14 +789,15 @@ def build_server(app: App) -> MCPServer:
         details: dict[str, Any],
         action: Callable,
         *,
+        before: Callable | None = None,
         created_groups: bool = False,
         secret: tuple[str, ...] = (),
-        journal_only: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Resolve the chat, enforce the send list, run the action between two journal lines.
 
+        ``before`` checks the target and returns what the first journal line should keep of it;
         ``created_groups`` also admits groups this server created; ``secret`` names result
-        fields that must not reach the journal, ``journal_only`` those that stay in it.
+        fields that must not reach the journal.
         """
         entity = await tg.resolve(chat)
         chat_id = utils.get_peer_id(entity)
@@ -763,10 +806,17 @@ def build_server(app: App) -> MCPServer:
             denied = Denied(f"chat {chat_id} is not in access.send_to; writing there is not allowed")
             app.audit.refused(tool, denied, chat_id=chat_id, **details)
             raise denied
+        if before is not None:
+            details = {**details, **await before(entity)}
         with app.audit.attempt(tool, chat_id=chat_id, **details) as attempt:
             result = await action(entity)
             attempt.done(result={k: v for k, v in result.items() if k not in secret})
-        return {"chat_id": chat_id, **{k: v for k, v in result.items() if k not in journal_only}}
+        return {"chat_id": chat_id, **result}
+
+    def sent(message: Any) -> dict[str, Any]:
+        if message is None:  # sent, but Telethon could not tell which message in the answer it is
+            return {"message_id": None, "note": "Telegram took it without saying its id; do not send it again"}
+        return {"message_id": message.id, "date": iso(message.date)}
 
     async def reply_target(entity: Any, reply_to: int | None, topic_id: int | None) -> int | None:
         """The message to reply to. In a forum a reply lands in the topic of the message it answers,
@@ -831,7 +881,7 @@ def build_server(app: App) -> MCPServer:
             m = await app.client.send_message(
                 entity, text, reply_to=target, silent=silent, parse_mode=parse_mode, link_preview=False
             )
-            return {"message_id": m.id, "date": iso(m.date)}
+            return sent(m)
 
         details = {"text": text, "reply_to": reply_to, "topic_id": topic_id, "silent": silent}
         return reply(await guarded("send_message", chat, details, action))
@@ -861,7 +911,7 @@ def build_server(app: App) -> MCPServer:
                 silent=silent,
                 parse_mode=None,
             )
-            return {"message_id": m.id, "date": iso(m.date)}
+            return sent(m)
 
         details = {"path": str(resolved), "caption": caption, "reply_to": reply_to, "topic_id": topic_id}
         return reply(await guarded("send_file", chat, details, action))
@@ -892,7 +942,8 @@ def build_server(app: App) -> MCPServer:
         silent: bool = False,
         topic_id: TopicId = None,
     ) -> CallToolResult:
-        """Schedule a text message with Telegram's own scheduler. Returns the scheduled message id."""
+        """Schedule a text message with Telegram's own scheduler, at least a minute and a half ahead.
+        Returns the scheduled message id."""
         check_text(text)
         when = _parse_when(send_at, "send_at", need_zone=True)
         if when > datetime.now(UTC) + timedelta(days=365):
@@ -910,7 +961,7 @@ def build_server(app: App) -> MCPServer:
             m = await app.client.send_message(
                 entity, text, reply_to=target, silent=silent, schedule=when, parse_mode=None, link_preview=False
             )
-            return {"scheduled_message_id": m.id, "send_at": iso(when)}
+            return {"scheduled_message_id": sent(m)["message_id"], "send_at": iso(when)}
 
         details = {"text": text, "send_at": iso(when), "reply_to": reply_to, "topic_id": topic_id}
         return reply(await guarded("schedule_message", chat, details, action))
@@ -949,7 +1000,10 @@ def build_server(app: App) -> MCPServer:
             try:
                 result = await app.client(request)
                 if result.missing_invitees:
-                    reason = NEEDS_LINK
+                    (missing,) = result.missing_invitees
+                    reason = NEEDS_PREMIUM if missing.premium_would_allow_invite else NEEDS_LINK
+                    if missing.premium_required_for_pm:
+                        reason = NO_MESSAGES
             except (errors.UserPrivacyRestrictedError, errors.UserNotMutualContactError):
                 reason = NEEDS_LINK
             except errors.UserAlreadyParticipantError:
@@ -987,15 +1041,21 @@ def build_server(app: App) -> MCPServer:
         with app.audit.attempt("create_group", **details) as attempt:
             result = await app.client(functions.channels.CreateChannelRequest(title=title, about=about, megagroup=True))
             chat_id = utils.get_peer_id(result.chats[0])
-            # From here on the group exists: it is recorded before anything else can fail.
-            store.add_created_group(chat_id, title)
             attempt.done(result={"chat_id": chat_id})
-        outcome = {"added": [], "not_added": []}
-        if users:
-            with app.audit.attempt("add_members", chat_id=chat_id, members=[u.id for u in users]) as attempt:
-                outcome = await invite(result.chats[0], users)
-                attempt.done(result=outcome)
-        return reply({"chat_id": chat_id, "title": title, **outcome})
+        # From here on the group exists, so the answer names it whatever happens next:
+        # an error would invite a second group.
+        out: dict[str, Any] = {"chat_id": chat_id, "title": title, "added": [], "not_added": []}
+        try:
+            store.add_created_group(chat_id, title)
+            if users:
+                with app.audit.attempt("add_members", chat_id=chat_id, members=[u.id for u in users]) as attempt:
+                    outcome = await invite(result.chats[0], users)
+                    attempt.done(result=outcome)
+                out.update(outcome)
+        except (OSError, sqlite3.Error) as exc:
+            log.exception("group %s was created but not recorded", chat_id)
+            out["problem"] = f"the group exists, but nobody was added: this server could not record it ({exc})"
+        return reply(out)
 
     @add(WRITE, Access.SEND, enabled=cfg.groups)
     async def add_members(chat: Chat, members: Members) -> CallToolResult:
@@ -1069,12 +1129,19 @@ def build_server(app: App) -> MCPServer:
         """Edit one of the owner's own messages."""
         check_text(text)
 
-        async def action(entity):
-            (msg,) = await own_messages(entity, [message_id])
-            await app.client.edit_message(entity, msg, text, parse_mode=None, link_preview=False)
-            return {"message_id": message_id, "old_text": msg.message}
+        old = {}
 
-        return reply(await guarded("edit_message", chat, {"message_id": message_id, "text": text}, action))
+        async def before(entity):
+            (msg,) = await own_messages(entity, [message_id])
+            old["old_text"] = msg.message
+            return old
+
+        async def action(entity):
+            await app.client.edit_message(entity, message_id, text, parse_mode=None, link_preview=False)
+            return {"message_id": message_id, **old}
+
+        details = {"message_id": message_id, "text": text}
+        return reply(await guarded("edit_message", chat, details, action, before=before))
 
     @add(DESTRUCTIVE, Access.MANAGE)
     async def delete_message(
@@ -1084,14 +1151,16 @@ def build_server(app: App) -> MCPServer:
     ) -> CallToolResult:
         """Delete the owner's own messages. Their texts stay in this server's journal."""
 
-        async def action(entity):
+        async def before(entity):
             if not for_everyone and isinstance(entity, types.Channel):
                 raise ValueError("in this kind of chat a message can only be deleted for everyone")
-            msgs = await own_messages(entity, message_ids)
+            return {"texts": [m.message for m in await own_messages(entity, message_ids)]}
+
+        async def action(entity):
             await app.client.delete_messages(entity, message_ids, revoke=for_everyone)
-            return {"deleted": message_ids, "texts": [m.message for m in msgs]}
+            return {"deleted": message_ids}
 
         details = {"message_ids": message_ids, "for_everyone": for_everyone}
-        return reply(await guarded("delete_message", chat, details, action, journal_only=("texts",)))
+        return reply(await guarded("delete_message", chat, details, action, before=before))
 
     return server

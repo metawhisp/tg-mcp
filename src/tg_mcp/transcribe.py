@@ -79,7 +79,8 @@ class Transcriber:
             raise TranscribeError("this message has no voice, video note or audio")
         model, minutes = self.cfg.transcribe_model, self.cfg.transcribe_max_minutes
         # Everything the text depends on.
-        key = f"{model} language={self.cfg.transcribe_language or 'auto'} minutes={minutes}"
+        recording = message.document.id  # the author can put another one into the same message
+        key = f"{model} document={recording} language={self.cfg.transcribe_language or 'auto'} minutes={minutes}"
         cached = self.store.get_transcript(chat_id, message.id, key)
         if cached is None:
             problem = engine_problem()
@@ -89,19 +90,21 @@ class Transcriber:
             with tempfile.TemporaryDirectory(dir=self.cfg.tmp_dir) as tmp:
                 path = Path(tmp) / "audio"
                 await download(client, message, path, self.cfg.max_download_mb)
-                result = await asyncio.get_running_loop().run_in_executor(self._worker, self._run, path, minutes * 60)
+                result, cut = await asyncio.get_running_loop().run_in_executor(
+                    self._worker, self._run, path, minutes * 60
+                )
             text, language = (result.get("text") or "").strip(), result.get("language")
             duration = message.file.duration
-            self.store.put_transcript(chat_id, message.id, key, text, language, duration)
-        out = cached or {"text": text, "language": language, "duration": duration}
+            self.store.put_transcript(chat_id, message.id, key, text, language, duration, cut)
+        out = cached or {"text": text, "language": language, "duration": duration, "cut": cut}
         out = {**out, "model": model, "cached": cached is not None}
-        if (out["duration"] or 0) > minutes * 60:
+        if out.pop("cut"):
             out["note"] = f"only the first {minutes} minutes (transcribe.max_minutes)"
         return out
 
-    def _run(self, path: Path, seconds: int) -> dict[str, Any]:
-        audio, _ = decode(path, seconds)
-        return self._model(audio)
+    def _run(self, path: Path, seconds: int) -> tuple[dict[str, Any], bool]:
+        audio, cut = decode(path, seconds)
+        return self._model(audio), cut
 
     def _model(self, audio: array.array) -> dict[str, Any]:
         import mlx_whisper  # optional dependency, imported only when used

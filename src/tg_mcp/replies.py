@@ -83,7 +83,12 @@ async def wait_for_reply(
     for message in existing:
         take(message)
     if partial:
-        return result(max(m.id for m in existing), more=True)
+        cursor = max(m.id for m in existing)
+        while not queue.empty():  # edits of what was just read; anything newer is read next time
+            message = queue.get_nowait()
+            if message.id <= cursor:
+                take(message)
+        return result(cursor, more=True)
     first_at = last_at = clock() if collected else None
 
     while True:
@@ -109,7 +114,8 @@ async def wait_for_reply(
 
 
 def _is_newer(message: Any, known: Any) -> bool:
-    """Whether ``message`` is a later edit of ``known``."""
+    """Whether ``message``, which came later, is an edit of ``known``. Telegram gives the time
+    of an edit in whole seconds, so of two with the same time the later one counts."""
     if message.edit_date is None:
         return False
-    return known.edit_date is None or message.edit_date > known.edit_date
+    return known.edit_date is None or message.edit_date >= known.edit_date

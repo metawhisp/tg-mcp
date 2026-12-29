@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS transcripts (
     language   TEXT,
     duration   REAL,
     created_at TEXT NOT NULL,
+    cut        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat_id, message_id, model)
 );
 CREATE TABLE IF NOT EXISTS created_groups (
@@ -120,9 +121,12 @@ class Store:
             row = self._db.execute("SELECT chat_id FROM send_to_pins WHERE entry = ?", (entry.lower(),)).fetchone()
         return row[0] if row else None
 
-    def pin(self, entry: str, chat_id: int) -> None:
+    def pin(self, entry: str, chat_id: int) -> int:
+        """Bind a name to the first account it was looked up as. Returns the one it is bound to."""
+        key = entry.lower()
         with self._lock:
-            self._db.execute("INSERT OR IGNORE INTO send_to_pins VALUES (?, ?, ?)", (entry.lower(), chat_id, utcnow()))
+            self._db.execute("INSERT OR IGNORE INTO send_to_pins VALUES (?, ?, ?)", (key, chat_id, utcnow()))
+            return self._db.execute("SELECT chat_id FROM send_to_pins WHERE entry = ?", (key,)).fetchone()[0]
 
     def keep_pins(self, entries: Iterable[str]) -> None:
         """Forget names that are no longer in the configuration."""
@@ -218,19 +222,26 @@ class Store:
     def get_transcript(self, chat_id: int, message_id: int, model: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._db.execute(
-                "SELECT text, language, duration, created_at FROM transcripts "
+                "SELECT text, language, duration, created_at, cut FROM transcripts "
                 "WHERE chat_id = ? AND message_id = ? AND model = ?",
                 (chat_id, message_id, model),
             ).fetchone()
         return dict(row) if row else None
 
     def put_transcript(
-        self, chat_id: int, message_id: int, model: str, text: str, language: str | None, duration: float | None
+        self,
+        chat_id: int,
+        message_id: int,
+        model: str,
+        text: str,
+        language: str | None,
+        duration: float | None,
+        cut: bool = False,
     ) -> None:
         with self._lock:
             self._db.execute(
-                "INSERT OR REPLACE INTO transcripts VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (chat_id, message_id, model, text, language, duration, utcnow()),
+                "INSERT OR REPLACE INTO transcripts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (chat_id, message_id, model, text, language, duration, utcnow(), cut),
             )
 
     # -- groups this server created -----------------------------------------

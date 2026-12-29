@@ -40,6 +40,12 @@ def stop_after(limit: int, error: Exception) -> Callable[[int, int], None]:
     return progress
 
 
+def media_of(message: Any) -> Any:
+    """The one picture or file ``message.file`` describes. A link preview can hold both, and given
+    the whole message Telethon would download the other one."""
+    return getattr(message, "photo", None) or getattr(message, "document", None) or message
+
+
 async def download(client: Any, message: Any, path: Path, max_mb: int) -> None:
     """Save the message's file to ``path``: a new file, readable by the owner only, never over
     an existing one, never more than ``max_mb``, and gone again if anything fails."""
@@ -50,7 +56,7 @@ async def download(client: Any, message: Any, path: Path, max_mb: int) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
-            await client.download_media(message, file=fh, progress_callback=stop_after(limit, too_big))
+            await client.download_media(media_of(message), file=fh, progress_callback=stop_after(limit, too_big))
         if not path.stat().st_size:
             raise MediaError("Telegram returned no data for this file")
     except BaseException:
@@ -126,7 +132,7 @@ async def fetch_view(client: Any, message: Any, uri: str) -> tuple[str, list[Any
     if kind in ("pdf", "image") and (message.file.size or 0) > limit:
         raise too_big
     raw = await client.download_media(
-        message,
+        media_of(message),
         file=bytes,
         thumb=-1 if kind == "thumb" else None,
         progress_callback=stop_after(limit, too_big),

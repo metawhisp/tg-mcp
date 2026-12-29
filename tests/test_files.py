@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import io
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from conftest import make_message
 from mcp.server.mcpserver.exceptions import ToolError
 from PIL import Image
 from telethon.tl import types
@@ -141,3 +143,29 @@ async def test_download_stops_at_the_limit_and_leaves_nothing_behind(tmp_path):
         await download(app, tg, file_message(), sender)
     assert sender.delivered == 3
     assert list(app.cfg.download_dir.iterdir()) == []
+
+
+async def test_a_link_preview_with_a_picture_and_a_video_gives_the_picture(tmp_path):
+    """Telethon describes the picture of such a message but would download the video."""
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    photo = types.Photo(
+        id=1, access_hash=0, file_reference=b"", date=now, sizes=[types.PhotoSize("s", 80, 80, 300)], dc_id=1
+    )
+    video = types.Document(
+        id=2, access_hash=0, file_reference=b"", date=now, mime_type="video/mp4", size=500, dc_id=1, attributes=[]
+    )
+    page = types.WebPage(id=3, url="https://e.org", display_url="e.org", hash=0, photo=photo, document=video)
+    message = make_message("look", id=8)
+    message.media = types.MessageMediaWebPage(page)
+    asked = []
+
+    class Client:
+        async def download_media(self, what, file, **kw):
+            asked.append(what)
+            if file is bytes:
+                return png(4, 4)
+            file.write(b"x")
+
+    await fetch_view(Client(), message, "tg://x")
+    await media.download(Client(), message, tmp_path / "f.jpg", 1)
+    assert asked == [photo, photo]

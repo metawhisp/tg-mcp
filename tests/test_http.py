@@ -19,8 +19,8 @@ INIT = {
 HEADERS = {"accept": "application/json, text/event-stream", "content-type": "application/json"}
 
 
-def make_client(tmp_path):
-    cfg = replace(load_config(tmp_path), http_token=TOKEN, http_port=8765)
+def make_client(tmp_path, **settings):
+    cfg = replace(load_config(tmp_path), http_token=TOKEN, http_port=8765, **settings)
     server = MCPServer(name="t")
 
     @server.tool()
@@ -106,3 +106,19 @@ def test_an_address_other_computers_use_is_accepted_as_host(tmp_path):
 
     cfg = replace(load_config(tmp_path), http_host="fd00::5", allow_remote=True)
     assert "[fd00::5]:8765" in security_settings(cfg).allowed_hosts
+
+
+def test_a_page_from_an_allowed_origin_can_call_and_others_cannot(tmp_path):
+    ask = {"access-control-request-method": "POST", "access-control-request-headers": "authorization,content-type"}
+    with make_client(tmp_path, allowed_origins=("https://ok.example",)) as client:
+        allowed = client.options("/mcp", headers={**ask, "origin": "https://ok.example"})
+        assert allowed.status_code == 200
+        assert allowed.headers["access-control-allow-origin"] == "https://ok.example"
+        foreign = client.options("/mcp", headers={**ask, "origin": "https://evil.example"})
+        assert foreign.status_code == 400 and "access-control-allow-origin" not in foreign.headers
+        origin = {**HEADERS, "origin": "https://ok.example"}
+        assert client.post("/mcp", json=INIT, headers=origin).status_code == 401
+        answer = client.post("/mcp", json=INIT, headers={**origin, "authorization": f"Bearer {TOKEN}"})
+        assert answer.status_code == 200 and answer.headers["access-control-allow-origin"] == "https://ok.example"
+    with make_client(tmp_path) as client:  # nothing allowed: no answer to any page
+        assert client.options("/mcp", headers={**ask, "origin": "https://ok.example"}).status_code == 401

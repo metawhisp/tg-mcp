@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from telethon import errors
+from telethon.sessions import MemorySession
 
 from tg_mcp import cli
 from tg_mcp.config import ConfigError, load_config, read_env_file
@@ -34,6 +35,7 @@ class Client:
     def __init__(self, user_id=1, authorized=False, logs_out=True, error=None):
         self.user_id, self.authorized, self.logs_out, self.error = user_id, authorized, logs_out, error
         self.logged_out = False
+        self.session = MemorySession()
 
     async def connect(self):
         if self.error:

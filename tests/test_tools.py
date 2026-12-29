@@ -17,6 +17,7 @@ from test_server import journal, make_app, payload
 from tg_mcp import server as server_module
 from tg_mcp.config import Access
 from tg_mcp.server import build_server
+from tg_mcp.telegram import FLOOD_SLEEP_S
 
 TEAM = -1000000000077
 FORUM = -1000000000078
@@ -210,7 +211,7 @@ async def test_a_supergroup_message_cannot_be_deleted_only_for_oneself(app_with)
     assert tg.client.sent == []
     out = await call(app, "delete_message", chat=TEAM, message_ids=[8])
     assert out["deleted"] == [8] and "mine" not in str(out)
-    assert journal(app)[-1]["result"]["texts"] == ["mine"]  # kept where the owner can find it
+    assert journal(app)[-1]["texts"] == ["mine"]  # kept where the owner can find it
 
 
 async def test_a_refused_draft_is_not_reported_as_saved(app_with):
@@ -337,3 +338,52 @@ async def test_a_waiting_call_keeps_telling_the_client_it_is_alive(app_with, mon
     async with Client(build_server(app)) as client:
         await client.call_tool(tool, args, progress_callback=progress)
     assert len(seen) >= 3 and seen == sorted(set(seen))
+
+
+# ---------------------------------------------------------------- second review
+
+
+async def test_a_history_of_exactly_one_part_has_no_more(app_with, monkeypatch):
+    monkeypatch.setattr(server_module, "MAX_SCAN", 3)
+    app, tg, _ = app_with()
+    for i in (101, 102, 103):
+        tg.client.messages[i] = make_message("hi", id=i)
+    out = await call(app, "wait_for_reply", chat=TEAM, after_id=100, from_user="@friend", settle=1)
+    assert out["more"] is False and out["next_after_id"] == 103
+
+
+async def test_a_sent_message_without_an_id_is_not_called_a_failure(app_with):
+    app, tg, _ = app_with(Access.SEND)
+
+    async def unmapped(*args, **kw):
+        return None  # Telethon could not match Telegram's answer to the request
+
+    tg.client.send_message = unmapped
+    out = await call(app, "send_message", chat="me", text="hi")
+    assert out["message_id"] is None and "do not send it again" in out["note"]
+    assert journal(app)[-1]["ok"] is True
+
+
+async def test_a_schedule_leaves_room_for_telegrams_rate_limit(app_with):
+    """Telethon may sit out a short rate limit first; a time less than 10 s away is sent at once."""
+    app, tg, _ = app_with(Access.SEND)
+    soon = datetime.now(UTC) + timedelta(seconds=FLOOD_SLEEP_S + 5)
+    with pytest.raises(ToolError, match="in the future"):
+        await call(app, "schedule_message", chat="me", text="hi", send_at=soon.isoformat())
+    assert tg.client.sent == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"), [("delete_message", {"message_ids": [8]}), ("edit_message", {"message_id": 8, "text": "b"})]
+)
+async def test_the_old_text_is_in_the_journal_before_it_is_gone(app_with, tool, args):
+    app, tg, _ = app_with(Access.MANAGE)
+    tg.client.messages[8] = make_message("mine", id=8, out=True, sender=OWNER_ID)
+    at_that_moment = []
+
+    async def act(*a, **kw):
+        at_that_moment.append(app.cfg.audit_path.read_text())
+
+    tg.client.delete_messages = tg.client.edit_message = act
+    await call(app, tool, chat=TEAM, **args)
+    assert "mine" in at_that_moment[0]

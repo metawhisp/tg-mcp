@@ -121,8 +121,7 @@ class SendList:
             except (ChatNotFound, errors.RPCError) as exc:  # allows nothing now; retried next call
                 log.warning("access.send_to: %s cannot be looked up: %s", entry, exc)
                 continue
-            self.store.pin(entry, found)
-            if found == chat_id:
+            if self.store.pin(entry, found) == chat_id:
                 return True
         return False
 

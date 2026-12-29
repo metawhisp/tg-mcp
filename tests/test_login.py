@@ -118,3 +118,11 @@ def test_login_flag_reaches_login(monkeypatch, tmp_path, argv, phone):
     monkeypatch.setattr(cli, "login", fake_login)
     assert cli.main(["--home", str(tmp_path), *argv]) == 0
     assert seen["phone"] is phone
+
+
+def test_an_empty_answer_is_asked_again(monkeypatch):
+    """Telethon takes an empty code for a request to send another one, and reports no error."""
+    answers(monkeypatch, ["", PHONE, "", "12345"], passwords=["", "secret"])
+    client = FakeClient([errors.SessionPasswordNeededError(request=None), None])
+    assert run(cli._phone_login(client)) is True
+    assert [(c["code"], c["password"]) for c in client.calls] == [("12345", None), (None, "secret")]

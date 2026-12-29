@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -287,3 +288,31 @@ async def test_set_admin_needs_a_group_the_owner_allowed(tmp_path):
             "set_admin", {"chat": -1000000000902, "user": "@friend", "rights": ["pin_messages"]}
         )
     assert tg.client.requests == []
+
+
+@pytest.mark.parametrize(
+    ("flags", "words"),
+    [
+        ({}, "invite link"),
+        ({"premium_would_allow_invite": True}, "Telegram Premium"),
+        ({"premium_required_for_pm": True}, "cannot be sent to them"),
+    ],
+)
+async def test_the_reason_for_a_missing_person_is_the_real_one(tmp_path, flags, words):
+    app, tg, _ = group_app(tmp_path)
+    missing = types.MissingInvitee(user_id=OTHER_ID, **flags)
+    tg.client.answers[functions.channels.InviteToChannelRequest] = SimpleNamespace(missing_invitees=[missing])
+    out = payload(await build_server(app).call_tool("create_group", {"title": "T", "members": ["@friend"]}))
+    assert words in out["not_added"][0]["reason"]
+
+
+async def test_a_created_group_is_reported_even_if_it_cannot_be_recorded(tmp_path):
+    app, _, _ = group_app(tmp_path)
+
+    def broken(*args):
+        raise sqlite3.OperationalError("disk is full")
+
+    app.store.add_created_group = broken
+    out = payload(await build_server(app).call_tool("create_group", {"title": "T", "members": ["@friend"]}))
+    assert out["chat_id"] == NEW_CHAT and "disk is full" in out["problem"] and out["added"] == []
+    assert journal(app)[0]["ok"] is True

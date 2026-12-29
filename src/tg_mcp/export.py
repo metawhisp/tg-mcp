@@ -22,6 +22,7 @@ from telethon.tl import types
 from .guard import private_dir
 from .serialize import display_name, iso, media_brief, reply_to_id
 from .store import utcnow
+from .telegram import messages_by_owner
 
 log = logging.getLogger("tg_mcp.export")
 
@@ -80,7 +81,7 @@ async def run_export(
                 kind = tg.chat_type(entity)
                 chat_id = utils.get_peer_id(entity)
                 title = "Saved Messages" if kind == "saved" else display_name(entity)
-                async for m in client.iter_messages(entity, from_user="me", offset_date=until):
+                async for m in messages_by_owner(client, entity, tg.me.id, offset_date=until):
                     if m.date < since:
                         break
                     if not isinstance(m, types.Message):

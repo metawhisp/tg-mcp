@@ -145,10 +145,15 @@ def print_qr(url: str) -> None:
 
 
 async def _ask(prompt: str, secret: bool = False) -> str:
-    """Read a line from the terminal without blocking the event loop that keeps Telegram connected."""
-    if secret:  # a password may legitimately start or end with a space
-        return await asyncio.to_thread(getpass.getpass, prompt)
-    return (await asyncio.to_thread(input, prompt)).strip()
+    """Read a line from the terminal without blocking the event loop that keeps Telegram connected.
+    An empty one is asked for again: Telethon gives an empty code or password a meaning of its own."""
+    answer = ""
+    while not answer:
+        if secret:  # a password may legitimately start or end with a space
+            answer = await asyncio.to_thread(getpass.getpass, prompt)
+        else:
+            answer = (await asyncio.to_thread(input, prompt)).strip()
+    return answer
 
 
 async def _password_step(client) -> bool:
@@ -221,9 +226,13 @@ async def login(cfg: Config, wait_s: int = 300, phone: bool = False) -> int:
     with contextlib.closing(SessionLock(cfg.lock_path)) as lock, contextlib.closing(Store(cfg.state_db)) as store:
         lock.acquire()
         client = make_client(cfg)
+        place = []
         try:
+            place = list(client.session.get_update_states())
             await client.connect()
-            if await client.is_user_authorized():
+            if not await client.is_user_authorized():
+                place = []
+            else:
                 me = await client.get_me()
                 claim_home(cfg, store, me)
                 print(f"Already logged in (user id {me.id}).")
@@ -241,6 +250,12 @@ async def login(cfg: Config, wait_s: int = 300, phone: bool = False) -> int:
             return 0
         finally:
             await client.disconnect()
+            # Telethon has just saved its place in the updates. Nobody listened to them here, so
+            # what came while the server was off would be lost: the server goes on from the old place.
+            if place:
+                for chat, state in place:
+                    client.session.set_update_state(chat, state)
+                client.session.close()
             if cfg.session_path.exists():
                 os.chmod(cfg.session_path, 0o600)
 

@@ -112,3 +112,18 @@ def test_a_delivered_message_is_not_reported_as_failed_when_the_journal_breaks(t
         log.path.unlink()
         log.path.mkdir()
         attempt.done(result={})  # logged, not raised: the caller would send it again
+
+
+async def test_a_name_that_changes_hands_during_the_first_lookup_admits_one_account(tmp_path):
+    store = Store(tmp_path / "s.db")
+    allowed = SendList(("@friend",), store)
+    both_asked = asyncio.Barrier(2)
+    answers = iter([5, 6])
+
+    async def resolve(ref):
+        chat_id = next(answers)
+        await both_asked.wait()
+        return chat_id
+
+    verdicts = await asyncio.gather(allowed.allows(5, resolve), allowed.allows(6, resolve))
+    assert sorted(verdicts) == [False, True]
