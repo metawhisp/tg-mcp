@@ -961,6 +961,8 @@ def build_server(app: App) -> MCPServer:
             m = await app.client.send_message(
                 entity, text, reply_to=target, silent=silent, schedule=when, parse_mode=None, link_preview=False
             )
+            if m is not None and m.date is not None and m.date < when - timedelta(seconds=5):
+                return {**sent(m), "note": "too late to schedule: Telegram sent the message at once"}
             return {"scheduled_message_id": sent(m)["message_id"], "send_at": iso(when)}
 
         details = {"text": text, "send_at": iso(when), "reply_to": reply_to, "topic_id": topic_id}
@@ -1014,7 +1016,8 @@ def build_server(app: App) -> MCPServer:
                 reason = stopped = "Telegram has limited invitations from this account; do not retry now"
             except errors.RPCError as exc:
                 reason = f"Telegram refused: {type(exc).__name__}"
-            except OSError as exc:  # the people already added stay in the answer
+            except (OSError, ValueError, sqlite3.Error) as exc:  # Telethon gives up with a ValueError
+                # The people already added stay in the answer.
                 reason = f"no answer from Telegram ({type(exc).__name__}); unknown whether they were added"
                 stopped = "not tried: the connection to Telegram was lost"
             if reason:

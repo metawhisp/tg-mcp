@@ -169,3 +169,22 @@ async def test_a_link_preview_with_a_picture_and_a_video_gives_the_picture(tmp_p
     await fetch_view(Client(), message, "tg://x")
     await media.download(Client(), message, tmp_path / "f.jpg", 1)
     assert asked == [photo, photo]
+
+
+async def test_a_long_download_can_renew_its_file_reference(tmp_path):
+    """Telethon needs the message for that, not only the file in it."""
+    message = make_message("", id=8)
+    message.media = types.MessageMediaDocument(
+        document=types.Document(
+            id=2, access_hash=0, file_reference=b"", date=None, mime_type="video/mp4", size=5, dc_id=1, attributes=[]
+        )
+    )
+    asked = []
+
+    class Client:
+        async def download_media(self, what, file, **kw):
+            asked.append(what)
+            file.write(b"x")
+
+    await media.download(Client(), message, tmp_path / "f.mp4", 1)
+    assert asked == [message]

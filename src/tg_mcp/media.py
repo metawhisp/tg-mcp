@@ -14,6 +14,7 @@ from typing import Any
 
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent
 from PIL import Image
+from telethon.tl import types
 
 from .guard import Denied
 
@@ -41,9 +42,11 @@ def stop_after(limit: int, error: Exception) -> Callable[[int, int], None]:
 
 
 def media_of(message: Any) -> Any:
-    """The one picture or file ``message.file`` describes. A link preview can hold both, and given
-    the whole message Telethon would download the other one."""
-    return getattr(message, "photo", None) or getattr(message, "document", None) or message
+    """What to ask Telethon for: the message, which lets it renew an expired file reference. But a
+    link preview can hold a picture and a file; ``message.file`` then describes the picture, and
+    given the message Telethon would download the file."""
+    preview = isinstance(getattr(message, "media", None), types.MessageMediaWebPage)
+    return message.photo if preview and message.photo else message
 
 
 async def download(client: Any, message: Any, path: Path, max_mb: int) -> None:

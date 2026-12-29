@@ -7,9 +7,12 @@ import shutil
 import subprocess
 import threading
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from conftest import make_message
+from telethon.tl import types
 
 from tg_mcp import transcribe
 from tg_mcp.config import load_config
@@ -148,3 +151,22 @@ async def test_a_cut_recording_is_reported_whatever_length_was_announced(transcr
     monkeypatch.setattr(transcribe, "decode", lambda path, seconds: ([0.0], True))
     for _ in range(2):  # fresh, then cached
         assert "first 1 minutes" in (await t.transcribe(Client(), 5, voice(duration=None)))["note"]
+
+
+def test_a_link_preview_is_not_a_recording():
+    now = datetime(2026, 12, 1, tzinfo=UTC)
+    video = types.Document(
+        id=2,
+        access_hash=0,
+        file_reference=b"",
+        date=now,
+        mime_type="video/mp4",
+        size=5,
+        dc_id=1,
+        attributes=[types.DocumentAttributeVideo(duration=5, w=1, h=1)],
+    )
+    own, linked = make_message("", id=1), make_message("https://e.org", id=2)
+    own.media = types.MessageMediaDocument(document=video)
+    page = types.WebPage(id=3, url="https://e.org", display_url="e.org", hash=0, document=video)
+    linked.media = types.MessageMediaWebPage(page)
+    assert transcribe.is_transcribable(own) and not transcribe.is_transcribable(linked)

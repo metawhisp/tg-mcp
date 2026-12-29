@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from telethon.tl import types
+
 from .config import Config
 from .guard import private_dir
 from .media import download
@@ -45,6 +47,8 @@ def engine_problem() -> str | None:
 
 
 def is_transcribable(message: Any) -> bool:
+    if isinstance(getattr(message, "media", None), types.MessageMediaWebPage):
+        return False  # what a link leads to, not a recording somebody sent
     return bool(message.voice or message.video_note or message.audio or (message.video and message.file))
 
 

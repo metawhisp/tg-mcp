@@ -387,3 +387,15 @@ async def test_the_old_text_is_in_the_journal_before_it_is_gone(app_with, tool, 
     tg.client.delete_messages = tg.client.edit_message = act
     await call(app, tool, chat=TEAM, **args)
     assert "mine" in at_that_moment[0]
+
+
+async def test_a_schedule_that_telegram_sent_at_once_says_so(app_with):
+    app, tg, _ = app_with(Access.SEND)
+
+    async def at_once(*args, **kw):
+        return SimpleNamespace(id=7, date=datetime.now(UTC))
+
+    tg.client.send_message = at_once
+    later = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    out = await call(app, "schedule_message", chat="me", text="hi", send_at=later)
+    assert "scheduled_message_id" not in out and out["message_id"] == 7 and "at once" in out["note"]

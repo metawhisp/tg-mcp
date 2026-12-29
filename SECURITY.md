@@ -21,4 +21,4 @@ Please do not open a public issue, and do not attach session files, tokens or re
   one where Telegram sends login codes.
 - **A misled agent inside the limits you set.** With `send_to = ["*"]` it can write to anybody.
 
-The latest release gets fixes.
+Fixes go to the `main` branch; `uv tool upgrade tg-mcp` installs them.

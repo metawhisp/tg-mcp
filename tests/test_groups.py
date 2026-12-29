@@ -316,3 +316,14 @@ async def test_a_created_group_is_reported_even_if_it_cannot_be_recorded(tmp_pat
     out = payload(await build_server(app).call_tool("create_group", {"title": "T", "members": ["@friend"]}))
     assert out["chat_id"] == NEW_CHAT and "disk is full" in out["problem"] and out["added"] == []
     assert journal(app)[0]["ok"] is True
+
+
+async def test_a_group_is_reported_when_telethon_gives_up_on_an_invitation(tmp_path):
+    app, tg, _ = group_app(tmp_path)
+
+    def gives_up(request):
+        raise ValueError("Request was unsuccessful 6 time(s)")
+
+    tg.client.answers[Invite] = gives_up
+    out = payload(await build_server(app).call_tool("create_group", {"title": "T", "members": ["@friend"]}))
+    assert out["chat_id"] == NEW_CHAT and "unknown" in out["not_added"][0]["reason"]

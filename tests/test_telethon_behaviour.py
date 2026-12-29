@@ -89,6 +89,15 @@ async def test_the_owners_messages_are_found_behind_a_page_of_the_other_persons(
     assert (job.status, job.messages) == ("done", 3)
 
 
+async def test_an_export_reads_no_further_back_than_asked(app):
+    """Also where the owner wrote nothing that could show the date has been passed."""
+    app, tg = app(private_chat(set(), last=1000))
+    since = START + timedelta(minutes=990)
+    job = new_job(app.cfg.export_dir, since, None)
+    await run_export(tg, job, since, None, ["@friend"], False)
+    assert (job.status, job.messages, len(tg.client.requests)) == ("done", 0, 1)
+
+
 async def test_a_search_inside_a_topic_searches(app):
     app, tg = app([make_message("lunch at noon", id=1), make_message("release plan", id=2)])
     team = types.Channel(id=77, title="T", photo=types.ChatPhotoEmpty(), date=None, megagroup=True, access_hash=1)
@@ -140,9 +149,10 @@ async def test_checking_a_login_leaves_missed_updates_to_the_server(tmp_path, mo
         async def disconnect(self):
             after = types.updates.State(pts=900, qts=1, date=START, seq=9, unread_count=0)
             self.session.set_update_state(0, after)
+            self.session.set_update_state(77, after)  # a channel it had no place in before
             self.session.close()
 
     monkeypatch.setattr(cli, "make_client", lambda cfg: Client())
     assert await cli.login(cfg) == 0 and "Already logged in" in capsys.readouterr().out
     states = dict(SQLiteSession(str(cfg.session_path.with_suffix(""))).get_update_states())
-    assert states[0].pts == 100
+    assert list(states) == [0] and states[0].pts == 100

@@ -116,14 +116,19 @@ def claim_home(cfg: Config, store: Store, me: types.User) -> None:
         )
 
 
-async def messages_by_owner(client: TelegramClient, entity: Any, me_id: int, **kwargs: Any) -> AsyncIterator[Any]:
-    """The owner's messages in a chat, newest first; ``kwargs`` as for ``iter_messages``.
+async def messages_by_owner(
+    client: TelegramClient, entity: Any, me_id: int, *, since: datetime | None = None, **kwargs: Any
+) -> AsyncIterator[Any]:
+    """The owner's messages in a chat, newest first, back to ``since``; the rest of the
+    arguments as for ``iter_messages``.
 
     Telegram cannot filter a private chat by sender, and Telethon's own filter gives up at the
     first page without a match, so there everything is read and sorted out here.
     """
     private = isinstance(entity, types.User)
     async for message in client.iter_messages(entity, from_user=None if private else "me", **kwargs):
+        if since is not None and message.date < since:
+            return
         if not private or message.sender_id == me_id:
             yield message
 

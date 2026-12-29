@@ -81,9 +81,7 @@ async def run_export(
                 kind = tg.chat_type(entity)
                 chat_id = utils.get_peer_id(entity)
                 title = "Saved Messages" if kind == "saved" else display_name(entity)
-                async for m in messages_by_owner(client, entity, tg.me.id, offset_date=until):
-                    if m.date < since:
-                        break
+                async for m in messages_by_owner(client, entity, tg.me.id, since=since, offset_date=until):
                     if not isinstance(m, types.Message):
                         continue
                     if m.fwd_from is not None and not include_forwarded:

@@ -226,13 +226,12 @@ async def login(cfg: Config, wait_s: int = 300, phone: bool = False) -> int:
     with contextlib.closing(SessionLock(cfg.lock_path)) as lock, contextlib.closing(Store(cfg.state_db)) as store:
         lock.acquire()
         client = make_client(cfg)
-        place = []
         try:
-            place = list(client.session.get_update_states())
             await client.connect()
-            if not await client.is_user_authorized():
-                place = []
-            else:
+            if await client.is_user_authorized():
+                # On disconnect Telethon saves its place in the updates. Nobody listens to them here,
+                # so what came while the server was off would be lost: the old place stays.
+                client.session.set_update_state = lambda *_: None
                 me = await client.get_me()
                 claim_home(cfg, store, me)
                 print(f"Already logged in (user id {me.id}).")
@@ -250,12 +249,6 @@ async def login(cfg: Config, wait_s: int = 300, phone: bool = False) -> int:
             return 0
         finally:
             await client.disconnect()
-            # Telethon has just saved its place in the updates. Nobody listened to them here, so
-            # what came while the server was off would be lost: the server goes on from the old place.
-            if place:
-                for chat, state in place:
-                    client.session.set_update_state(chat, state)
-                client.session.close()
             if cfg.session_path.exists():
                 os.chmod(cfg.session_path, 0o600)
 
