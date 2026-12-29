@@ -16,3 +16,11 @@ build/
 *.db-shm
 audit.jsonl
 *.log
+*.env.*
+files/
+exports/
+tmp/
+*.part
+*.lock
+!uv.lock
+.DS_Store

@@ -1,15 +1,31 @@
 [project]
 name = "tg-mcp"
 version = "0.1.0"
-description = "MCP server for a personal Telegram account: reading, owner @-mention queue, live replies, gated writing."
+description = "MCP server for your own Telegram account: reads chats, queues your @-tags, waits for replies, writes only where you allow it."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "MetaWhisp" }]
+keywords = ["mcp", "model-context-protocol", "telegram", "telethon", "ai-agents", "claude", "whisper"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Framework :: AsyncIO",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Chat",
+]
 dependencies = [
     "mcp>=2.3,<3",
     "telethon>=1.46,<2",
     "pillow>=11",
+    "pydantic>=2.11",
     "qrcode>=8.2",
     "uvicorn>=0.30",
     "starlette>=0.40",
@@ -17,6 +33,10 @@ dependencies = [
 
 [project.optional-dependencies]
 voice = ["mlx-whisper>=0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[project.urls]
+Repository = "https://github.com/metawhisp/tg-mcp"
+Issues = "https://github.com/metawhisp/tg-mcp/issues"
 
 [project.scripts]
 tg-mcp = "tg_mcp.cli:main"

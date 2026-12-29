@@ -6,7 +6,7 @@ Layout of ``$TG_MCP_HOME`` (default ``~/.config/tg-mcp``)::
     .env            secrets: TG_API_ID, TG_API_HASH, TG_MCP_HTTP_TOKEN (mode 600)
     tg-mcp.session  Telethon session (mode 600)
     state.db        SQLite: account id, mention queue, transcript cache, whom send_to names mean
-    audit.jsonl     one line per write attempt
+    audit.jsonl     journal of writes: what was asked, whether it happened
     files/          default download folder
     exports/        default export folder
 
@@ -59,7 +59,8 @@ host = "127.0.0.1"
 port = 8765
 # Extra browser origins allowed to call the HTTP endpoint (normally none).
 allowed_origins = []
-# Needed for a host other computers can reach. The traffic is not encrypted.
+# Needed when host is an address other computers can reach (give the address itself,
+# not 0.0.0.0). The traffic is not encrypted.
 allow_remote = false
 
 [transcribe]
