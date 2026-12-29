@@ -40,6 +40,9 @@ log = logging.getLogger("tg_mcp.server")
 
 MAX_TEXT = 4096
 MAX_CAPTION = 1024
+MAX_GROUP_TITLE = 128
+MAX_GROUP_ABOUT = 255
+MAX_INVITES = 20  # per call; mass invitations get the account limited by Telegram
 
 Chat = Annotated[
     str | int,
@@ -48,7 +51,13 @@ Chat = Annotated[
     ),
 ]
 MessageId = Annotated[int, Field(description="Message id inside the chat")]
+Members = Annotated[
+    list[str | int],
+    Field(max_length=MAX_INVITES, description='People to add: "@username" or numeric user id'),
+]
 TopicId = Annotated[int | None, Field(description="Forum topic id (see list_topics); omit outside forums")]
+
+NEEDS_LINK = "their privacy settings do not let you add them; give them an invite link (create_invite_link)"
 
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 LOCAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -121,9 +130,9 @@ def build_server(app: App) -> MCPServer:
         ),
     )
 
-    def add(annotations: ToolAnnotations, level: Access = Access.READ):
+    def add(annotations: ToolAnnotations, level: Access = Access.READ, *, enabled: bool = True):
         def decorator(fn: Callable) -> Callable:
-            if cfg.access >= level:
+            if enabled and cfg.access >= level:
                 server.add_tool(tool_errors(fn), annotations=annotations)
             return fn
 
@@ -585,6 +594,7 @@ def build_server(app: App) -> MCPServer:
             transport=app.transport,
             access_level=cfg.access.name.lower(),
             send_to=list(cfg.send_to) if cfg.access >= Access.SEND else [],
+            groups=cfg.groups and cfg.access >= Access.SEND,
             transcription=engine_problem() or "ready",
             exports=[j.public() for j in app.exports.values()],
         )
@@ -592,11 +602,24 @@ def build_server(app: App) -> MCPServer:
 
     # ------------------------------------------------------------------ writing
 
-    async def guarded(tool: str, chat: Any, details: dict[str, Any], action: Callable) -> Any:
-        """Resolve the chat, enforce the send list, run the action, journal the outcome."""
+    async def guarded(
+        tool: str,
+        chat: Any,
+        details: dict[str, Any],
+        action: Callable,
+        *,
+        created_groups: bool = False,
+        secret: tuple[str, ...] = (),
+    ) -> Any:
+        """Resolve the chat, enforce the send list, run the action, journal the outcome.
+
+        ``created_groups`` also admits groups this server created; ``secret`` names
+        result fields that must not reach the journal.
+        """
         entity = await tg.resolve(chat)
         chat_id = utils.get_peer_id(entity)
-        if not await app.send_list.allows(chat_id, tg.resolve_id):
+        allowed = created_groups and store.is_created_group(chat_id)
+        if not allowed and not await app.send_list.allows(chat_id, tg.resolve_id):
             app.audit.write(tool, ok=False, chat_id=chat_id, denied="not in access.send_to", **details)
             raise Denied(f"chat {chat_id} is not in access.send_to; writing there is not allowed")
         try:
@@ -604,7 +627,8 @@ def build_server(app: App) -> MCPServer:
         except Exception as exc:
             app.audit.write(tool, ok=False, chat_id=chat_id, error=f"{type(exc).__name__}: {exc}", **details)
             raise
-        app.audit.write(tool, ok=True, chat_id=chat_id, result=result, **details)
+        journaled = {k: v for k, v in result.items() if k not in secret}
+        app.audit.write(tool, ok=True, chat_id=chat_id, result=journaled, **details)
         return {"chat_id": chat_id, **result}
 
     def check_text(text: str, limit: int = MAX_TEXT) -> None:
@@ -740,6 +764,105 @@ def build_server(app: App) -> MCPServer:
 
         details = {"text": text, "send_at": iso(when), "reply_to": reply_to, "topic_id": topic_id}
         return reply(await guarded("schedule_message", chat, details, action))
+
+    # ------------------------------------------------------------------- groups
+
+    async def people(members: list[str | int]) -> list[types.User]:
+        """Resolve every member up front, so a typo stops the call before anything changes."""
+        found: dict[int, types.User] = {}
+        for ref in members:
+            entity = await tg.resolve(ref)
+            if not isinstance(entity, types.User):
+                raise ValueError(f"{ref!r} is not a person")
+            found[entity.id] = entity
+        return list(found.values())
+
+    async def invite(group: Any, users: list[types.User]) -> dict[str, Any]:
+        """Add people one by one: Telegram's answer then says exactly who was refused and why."""
+        added, not_added = [], []
+        stopped = None
+        for user in users:
+            person = {"user_id": user.id, "name": display_name(user)}
+            if stopped:
+                not_added.append({**person, "reason": stopped})
+                continue
+            target = utils.get_input_user(user)
+            if isinstance(group, types.Chat):
+                request = functions.messages.AddChatUserRequest(chat_id=group.id, user_id=target, fwd_limit=0)
+            else:
+                request = functions.channels.InviteToChannelRequest(utils.get_input_channel(group), [target])
+            reason = None
+            try:
+                result = await app.client(request)
+                if result.missing_invitees:
+                    reason = NEEDS_LINK
+            except (errors.UserPrivacyRestrictedError, errors.UserNotMutualContactError):
+                reason = NEEDS_LINK
+            except errors.UserAlreadyParticipantError:
+                reason = "already in the group"
+            except errors.FloodWaitError as exc:
+                reason = stopped = f"Telegram rate limit: retry in {exc.seconds} s"
+            except errors.PeerFloodError:
+                reason = stopped = "Telegram has limited invitations from this account; do not retry now"
+            except errors.RPCError as exc:
+                reason = f"Telegram refused: {type(exc).__name__}"
+            if reason:
+                not_added.append({**person, "reason": reason})
+            else:
+                added.append(person)
+        return {"added": added, "not_added": not_added}
+
+    @add(WRITE, Access.SEND, enabled=cfg.groups)
+    async def create_group(
+        title: Annotated[str, Field(description="Group name, 1-128 characters")],
+        members: Members = (),
+        about: Annotated[str, Field(description="Group description, up to 255 characters")] = "",
+    ) -> CallToolResult:
+        """Create a private group owned by the account and add people to it. Returns its chat_id,
+        who was added, and who was not and why. The people added are notified by Telegram."""
+        title, about = title.strip(), about.strip()
+        if not 1 <= len(title) <= MAX_GROUP_TITLE:
+            raise ValueError(f"title must be 1-{MAX_GROUP_TITLE} characters")
+        if len(about) > MAX_GROUP_ABOUT:
+            raise ValueError(f"about is {len(about)} characters; Telegram's limit is {MAX_GROUP_ABOUT}")
+        users = await people(list(members))
+        details = {"title": title, "about": about, "members": [u.id for u in users]}
+        try:
+            result = await app.client(functions.channels.CreateChannelRequest(title=title, about=about, megagroup=True))
+        except Exception as exc:
+            app.audit.write("create_group", ok=False, error=f"{type(exc).__name__}: {exc}", **details)
+            raise
+        group = result.chats[0]
+        chat_id = utils.get_peer_id(group)
+        store.add_created_group(chat_id, title)
+        outcome = await invite(group, users)
+        app.audit.write("create_group", ok=True, chat_id=chat_id, result=outcome, **details)
+        return reply({"chat_id": chat_id, "title": title, **outcome})
+
+    @add(WRITE, Access.SEND, enabled=cfg.groups)
+    async def add_members(chat: Chat, members: Members) -> CallToolResult:
+        """Add people to a group. Returns who was added, and who was not and why.
+        The people added are notified by Telegram."""
+        users = await people(members)
+
+        async def action(entity):
+            if isinstance(entity, types.User):
+                raise ValueError(f"{chat!r} is not a group")
+            return await invite(entity, users)
+
+        details = {"members": [u.id for u in users]}
+        return reply(await guarded("add_members", chat, details, action, created_groups=True))
+
+    @add(WRITE, Access.SEND, enabled=cfg.groups)
+    async def create_invite_link(chat: Chat) -> CallToolResult:
+        """Create a new invite link for a group, for people whose privacy settings do not let
+        others add them. Anyone who has the link can join; nothing is sent to anybody."""
+
+        async def action(entity):
+            invite_link = await app.client(functions.messages.ExportChatInviteRequest(peer=entity))
+            return {"link": invite_link.link}
+
+        return reply(await guarded("create_invite_link", chat, {}, action, created_groups=True, secret=("link",)))
 
     async def own_messages(entity: Any, ids: list[int]) -> list[Any]:
         msgs = await app.client.get_messages(entity, ids=ids)

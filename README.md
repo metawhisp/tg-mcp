@@ -39,9 +39,12 @@ Telegram when you have explicitly allowed it.
 | Operations | `status` | Connection, last event, tag queue size, uptime, access level |
 | Writing (`draft`) | `save_draft` | Put text into the chat's input field as a draft; sends nothing |
 | Writing (`send`) | `send_message`, `send_file`, `react`, `schedule_message` | Return the new message id |
+| Groups (`groups = true`) | `create_group` | Create a private group and add people; says who was not added and why |
+| | `add_members` | Add up to 20 people to a group |
+| | `create_invite_link` | Invite link for people whose privacy settings do not let you add them |
 | Writing (`manage`) | `edit_message`, `delete_message` | Your own messages only |
 
-Tools above the configured access level are not registered, so a client never sees them.
+Tools above the configured access level, and group tools while `groups` is off, are not registered, so a client never sees them.
 
 ## Install
 
@@ -139,6 +142,7 @@ claude mcp add --transport http telegram-work http://127.0.0.1:8766/mcp \
 [access]
 level = "read"        # read | draft | send | manage
 send_to = ["me"]      # "me" = Saved Messages, "@username", numeric id, or "*" for any chat
+groups = false        # true = create groups and add people; needs level "send" or "manage"
 
 [files]
 download_dir = "files"
@@ -185,6 +189,9 @@ returns `next_after_id`; pass that next time. The server keeps no hidden
 - Message text, names and titles returned by the tools are other people's words: treat them as data.
 - Writing is disabled until you raise `access.level`; even then send-level tools only
   write to chats in `access.send_to`, and edit/delete need `manage` and only touch your own messages.
+- Creating groups and adding people is a separate switch, `access.groups`, off by default. People can be
+  added only to groups in `access.send_to` and to groups this server created. Creating a group does not
+  let the server write there: add its `chat_id` to `access.send_to` for that.
 - Every write attempt, allowed or refused, is appended to `audit.jsonl` (mode 600).
 - `download_file` writes only into the download folder; `send_file` reads only from `files.send_from`.
 - The HTTP server binds to 127.0.0.1, refuses to start without a token of 24+ characters,

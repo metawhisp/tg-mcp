@@ -38,6 +38,9 @@ level = "read"
 # Chats the send-level tools may write to: "me" (Saved Messages), "@username",
 # a numeric chat id, or "*" for any chat. Empty list = nowhere.
 send_to = ["me"]
+# true = + create_group, add_members, create_invite_link (needs level "send" or higher).
+# People can be added to groups in send_to and to groups this server created.
+groups = false
 
 [files]
 # Relative paths are inside the tg-mcp home folder.
@@ -86,6 +89,7 @@ class Config:
     api_hash: str | None = None
     access: Access = Access.READ
     send_to: tuple[str, ...] = ("me",)
+    groups: bool = False
     download_dir: Path = field(default_factory=Path)
     export_dir: Path = field(default_factory=Path)
     send_from: tuple[Path, ...] = ()
@@ -236,6 +240,10 @@ def load_config(home: Path | None = None) -> Config:
     if not isinstance(send_to, list) or not all(isinstance(x, str | int) for x in send_to):
         raise ConfigError("access.send_to must be a list of chat references")
 
+    groups = access.get("groups", False)
+    if not isinstance(groups, bool):
+        raise ConfigError(f"access.groups must be true or false; got {groups!r}")
+
     language = str(transcribe.get("language", "") or "").strip() or None
 
     return Config(
@@ -244,6 +252,7 @@ def load_config(home: Path | None = None) -> Config:
         api_hash=env.get("TG_API_HASH") or None,
         access=Access.parse(str(access.get("level", "read"))),
         send_to=tuple(str(x).strip() for x in send_to if str(x).strip()),
+        groups=groups,
         download_dir=_resolve_dir(home, files.get("download_dir"), "files"),
         export_dir=_resolve_dir(home, files.get("export_dir"), "exports"),
         send_from=tuple(_resolve_dir(home, p, "files") for p in files.get("send_from", []) or []),

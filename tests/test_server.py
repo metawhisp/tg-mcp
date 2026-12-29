@@ -44,6 +44,7 @@ class FakeClient:
         self.sent = []
         self.messages: dict[int, types.Message] = {}
         self.requests = []
+        self.answers: dict[type, object] = {}  # request class -> result, or a callable(request)
 
     async def send_message(self, entity, text, **kw):
         self.sent.append((utils.get_peer_id(entity), text, kw))
@@ -59,7 +60,8 @@ class FakeClient:
 
     async def __call__(self, request):
         self.requests.append(request)
-        return True
+        answer = self.answers.get(type(request), True)
+        return answer(request) if callable(answer) else answer
 
 
 class FakeTG:
@@ -85,8 +87,8 @@ class FakeTG:
         return {"connected": True}
 
 
-def make_app(tmp_path, level: Access, send_to=("me",)):
-    cfg = replace(load_config(tmp_path), access=level, send_to=send_to)
+def make_app(tmp_path, level: Access, send_to=("me",), **settings):
+    cfg = replace(load_config(tmp_path), access=level, send_to=send_to, **settings)
     store = Store(cfg.state_db)
     tg = FakeTG(store)
     return App(cfg, store, tg, "test"), tg, store

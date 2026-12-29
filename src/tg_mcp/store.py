@@ -1,4 +1,4 @@
-"""SQLite state: the owner's mention queue and the transcript cache.
+"""SQLite state: the owner's mention queue, the transcript cache and the groups this server created.
 
 The queue is the source of truth for tags. Rows are written by the Telegram
 event handler whether or not any MCP client is connected, survive restarts,
@@ -44,6 +44,11 @@ CREATE TABLE IF NOT EXISTS transcripts (
     duration   REAL,
     created_at TEXT NOT NULL,
     PRIMARY KEY (chat_id, message_id, model)
+);
+CREATE TABLE IF NOT EXISTS created_groups (
+    chat_id    INTEGER PRIMARY KEY,
+    title      TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -168,6 +173,17 @@ class Store:
                 "INSERT OR REPLACE INTO transcripts VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (chat_id, message_id, model, text, language, duration, utcnow()),
             )
+
+    # -- groups this server created -----------------------------------------
+
+    def add_created_group(self, chat_id: int, title: str) -> None:
+        with self._lock:
+            self._db.execute("INSERT OR REPLACE INTO created_groups VALUES (?, ?, ?)", (chat_id, title, utcnow()))
+
+    def is_created_group(self, chat_id: int) -> bool:
+        with self._lock:
+            row = self._db.execute("SELECT 1 FROM created_groups WHERE chat_id = ?", (chat_id,)).fetchone()
+        return row is not None
 
 
 def _mention_row(row: sqlite3.Row) -> dict[str, Any]:
