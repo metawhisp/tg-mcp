@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import OTHER_ID, OWNER_ID, make_message, make_user
+from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors, functions, utils
 from telethon.tl import types
@@ -304,3 +305,35 @@ async def test_a_chat_named_twice_is_exported_once(app_with):
     await asyncio.gather(*app.export_tasks)
     assert app.exports[job["id"]].chats_total == 1 and app.exports[job["id"]].messages == 1
     assert utils.get_peer_id(tg.by_ref["@friend"]) == OTHER_ID
+
+
+# ---------------------------------------------------------------- long waits
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("wait_for_mentions", {"timeout": 0.3}),
+        ("wait_for_reply", {"chat": "@friend", "after_id": 0, "timeout": 1}),
+        ("transcribe_voice", {"chat": "@friend", "message_id": 1}),
+    ],
+)
+async def test_a_waiting_call_keeps_telling_the_client_it_is_alive(app_with, monkeypatch, tool, args):
+    """Claude Code drops an HTTP call after five minutes without an answer or progress."""
+    monkeypatch.setattr(server_module, "HEARTBEAT_S", 0.05)
+    app, tg, _ = app_with()
+    tg.client.messages[1] = make_message("voice", id=1, out=True)
+
+    async def slow(client, chat_id, message):
+        await asyncio.sleep(0.3)
+        return {}
+
+    app.transcriber.transcribe = slow
+    seen = []
+
+    async def progress(done, total, message):
+        seen.append(done)
+
+    async with Client(build_server(app)) as client:
+        await client.call_tool(tool, args, progress_callback=progress)
+    assert len(seen) >= 3 and seen == sorted(set(seen))

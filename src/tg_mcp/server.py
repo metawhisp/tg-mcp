@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import itertools
 import json
 import logging
 import time
@@ -15,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
@@ -47,6 +48,7 @@ MAX_INVITES = 20  # per call; mass invitations get the account limited by Telegr
 MAX_ANSWER = 40_000  # characters of messages in one answer; clients cut or refuse much longer ones
 MAX_SCAN = 1000  # messages of history one wait_for_reply call reads
 KEEP_EXPORTS = 20  # finished exports remembered for status
+HEARTBEAT_S = 30.0  # clients drop a call that stays silent for minutes
 SCHEDULE_LEAD = timedelta(seconds=15)  # closer than about 10 s Telegram sends at once
 
 Chat = Annotated[
@@ -104,6 +106,23 @@ class App:
 def reply(data: Any) -> CallToolResult:
     text = json.dumps(data, ensure_ascii=False, default=str)
     return CallToolResult(content=[TextContent(type="text", text=text)])
+
+
+@contextlib.asynccontextmanager
+async def heartbeat(ctx: Context):
+    """Report progress for as long as the body runs, so that the client keeps waiting too."""
+
+    async def beat() -> None:
+        for n in itertools.count(1):
+            await asyncio.sleep(HEARTBEAT_S)
+            await ctx.report_progress(n, message="still waiting")
+
+    task = asyncio.create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def fit(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -471,6 +490,7 @@ def build_server(app: App) -> MCPServer:
 
     @add(READ)
     async def wait_for_mentions(
+        ctx: Context,
         timeout: Annotated[float, Field(ge=0, le=3600, description="Seconds to wait when nothing is pending")] = 60,
         after_id: Annotated[int | None, Field(description="Only queue entries with queue_id greater than this")] = None,
         limit: Annotated[int, Field(ge=1, le=200)] = 50,
@@ -482,7 +502,7 @@ def build_server(app: App) -> MCPServer:
         private chats, channels, bots and the owner's own messages never enter the queue."""
         deadline = time.monotonic() + timeout
         cond = tg.mentions_changed
-        async with cond:
+        async with heartbeat(ctx), cond:
             while True:
                 rows = store.mentions(after_id=after_id, include_acked=include_acked, limit=limit)
                 remaining = deadline - time.monotonic()
@@ -515,6 +535,7 @@ def build_server(app: App) -> MCPServer:
 
     @add(READ)
     async def wait_for_reply(
+        ctx: Context,
         chat: Chat,
         after_id: Annotated[
             int, Field(description="Wait for messages newer than this id (e.g. the owner's last message)")
@@ -569,15 +590,16 @@ def build_server(app: App) -> MCPServer:
 
         queue = tg.subscribe(chat_id)
         try:
-            result = await wait_reply_core(
-                after_id=after_id,
-                queue=queue,
-                fetch_existing=fetch_existing,
-                accept=accept,
-                timeout=timeout,
-                settle=settle,
-                typing_active=lambda: tg.typing_recent(chat_id, target),
-            )
+            async with heartbeat(ctx):
+                result = await wait_reply_core(
+                    after_id=after_id,
+                    queue=queue,
+                    fetch_existing=fetch_existing,
+                    accept=accept,
+                    timeout=timeout,
+                    settle=settle,
+                    typing_active=lambda: tg.typing_recent(chat_id, target),
+                )
         finally:
             tg.unsubscribe(chat_id, queue)
         items = [as_dict(m, forum) for m in result.messages]
@@ -622,11 +644,12 @@ def build_server(app: App) -> MCPServer:
         return reply(digest)
 
     @add(READ)
-    async def transcribe_voice(chat: Chat, message_id: MessageId) -> CallToolResult:
+    async def transcribe_voice(ctx: Context, chat: Chat, message_id: MessageId) -> CallToolResult:
         """Transcribe a voice message, video note or audio locally on this Mac (mlx-whisper).
         Audio never leaves the machine; results are cached."""
         chat_id, msg = await media_of(chat, message_id)
-        result = await app.transcriber.transcribe(app.client, chat_id, msg)
+        async with heartbeat(ctx):
+            result = await app.transcriber.transcribe(app.client, chat_id, msg)
         return reply({"chat_id": chat_id, "message_id": message_id, **result})
 
     @add(READ)
