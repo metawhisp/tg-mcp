@@ -211,3 +211,26 @@ async def test_create_invite_link(tmp_path):
     out = payload(await server.call_tool("create_invite_link", {"chat": NEW_CHAT}))
     assert out == {"chat_id": NEW_CHAT, "link": "https://t.me/+abc"}
     assert "t.me/+abc" not in app.cfg.audit_path.read_text()  # whoever has the link can join
+
+
+async def test_a_lost_connection_while_inviting_still_reports_the_new_group(tmp_path):
+    app, tg, store = group_app(tmp_path)
+
+    def broken(request):
+        raise ConnectionError("connection lost")
+
+    tg.client.answers[Invite] = broken
+    out = payload(await build_server(app).call_tool("create_group", {"title": "Trip", "members": ["@friend"]}))
+    assert out["chat_id"] == NEW_CHAT and out["added"] == []
+    assert "unknown" in out["not_added"][0]["reason"]
+    assert store.is_created_group(NEW_CHAT)
+    assert [e["tool"] for e in journal(app)] == ["create_group", "add_members"]
+
+
+async def test_members_are_not_added_to_a_broadcast_channel(tmp_path):
+    app, tg, _ = group_app(tmp_path, send_to=("me", "-1000000000901"))
+    news = types.Channel(id=901, title="News", photo=types.ChatPhotoEmpty(), date=None, broadcast=True, access_hash=1)
+    tg.by_ref[-1000000000901] = news
+    with pytest.raises(ToolError, match="not a group"):
+        await build_server(app).call_tool("add_members", {"chat": -1000000000901, "members": ["@friend"]})
+    assert requests(tg, Invite) == []

@@ -61,10 +61,18 @@ class SendList:
 _UNSAFE = re.compile(r"[^\w.\- ()\[\]]+", re.UNICODE)
 
 
+MAX_NAME_BYTES = 200  # file systems allow 255 bytes; the rest is room for " (12)"
+
+
 def safe_filename(name: str, fallback: str) -> str:
     name = unicodedata.normalize("NFC", os.path.basename(name or "")).strip()
     name = _UNSAFE.sub("_", name).strip(" .")
-    return name[:150] or fallback
+    stem, suffix = os.path.splitext(name)
+    if len(suffix.encode()) > 20:  # not an extension, just a dot in a long name
+        stem, suffix = name, ""
+    room = MAX_NAME_BYTES - len(suffix.encode())
+    stem = stem.encode()[:room].decode(errors="ignore")
+    return stem + suffix or fallback
 
 
 def private_dir(path: Path) -> Path:
@@ -85,6 +93,17 @@ def unique_path(directory: Path, name: str) -> Path:
         candidate = directory / f"{stem} ({n}){suffix}"
         n += 1
     return candidate
+
+
+_SECRET_NAME = re.compile(r"\.env(\..*)?|.*\.session(-journal|-wal|-shm)?", re.IGNORECASE)
+
+
+def not_secret(path: Path, home: Path) -> Path:
+    """Refuse files that would give the account away, even inside an allowed folder: everything
+    lying directly in the server's own folder, and .env and Telethon session files anywhere."""
+    if path.parent == home.expanduser().resolve() or _SECRET_NAME.fullmatch(path.name):
+        raise Denied(f"{path.name} may hold secrets and is never sent")
+    return path
 
 
 def inside(path: Path, roots: tuple[Path, ...]) -> Path:

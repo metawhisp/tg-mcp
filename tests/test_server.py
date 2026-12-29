@@ -13,6 +13,7 @@ from telethon.tl import types
 
 from tg_mcp.config import Access, load_config
 from tg_mcp.mentions import Owner
+from tg_mcp.serialize import chat_type
 from tg_mcp.server import App, build_server
 from tg_mcp.store import Store
 from tg_mcp.telegram import ChatNotFound
@@ -50,6 +51,10 @@ class FakeClient:
         self.sent.append((utils.get_peer_id(entity), text, kw))
         return SimpleNamespace(id=500 + len(self.sent), date=None)
 
+    async def send_file(self, entity, path, **kw):
+        self.sent.append((utils.get_peer_id(entity), path, kw))
+        return SimpleNamespace(id=500 + len(self.sent), date=None)
+
     async def get_messages(self, entity, ids=None, **kw):
         if isinstance(ids, list):
             return [self.messages.get(i) for i in ids]
@@ -82,6 +87,9 @@ class FakeTG:
 
     async def resolve_id(self, ref):
         return utils.get_peer_id(await self.resolve(ref))
+
+    def chat_type(self, entity):
+        return chat_type(entity, self.me.id)
 
     def status(self):
         return {"connected": True}
@@ -194,3 +202,22 @@ async def test_unknown_chat_is_a_readable_error(tmp_path):
     app, _, _ = make_app(tmp_path, Access.READ)
     with pytest.raises(ToolError, match="no chat"):
         await build_server(app).call_tool("get_chat", {"chat": "@nobody"})
+
+
+async def test_a_call_the_client_gave_up_on_is_journaled(tmp_path):
+    """The request may have reached Telegram, so the journal must not stay silent."""
+    app, tg, _ = make_app(tmp_path, Access.SEND)
+    started = asyncio.Event()
+
+    async def never(*args, **kw):
+        started.set()
+        await asyncio.sleep(60)
+
+    tg.client.send_message = never
+    call = asyncio.create_task(build_server(app).call_tool("send_message", {"chat": "me", "text": "hi"}))
+    await started.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    line = json.loads(app.cfg.audit_path.read_text().splitlines()[-1])
+    assert line["ok"] is False and "outcome unknown" in line["error"] and line["text"] == "hi"

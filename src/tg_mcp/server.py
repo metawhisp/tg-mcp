@@ -9,6 +9,7 @@ import contextlib
 import functools
 import json
 import logging
+import os
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -26,8 +27,8 @@ from . import __version__
 from .config import Access, Config
 from .digest import unread_digest as build_digest
 from .export import ExportJob, new_job, run_export
-from .guard import AuditLog, Denied, SendList, inside, safe_filename, unique_path
-from .media import MediaError, fetch_view
+from .guard import AuditLog, Denied, SendList, inside, not_secret, safe_filename, unique_path
+from .media import MediaError, fetch_view, stop_after
 from .mentions import tag_reason
 from .replies import wait_for_reply as wait_reply_core
 from .serialize import chat_brief, display_name, iso, message_dict, usernames
@@ -358,17 +359,24 @@ def build_server(app: App) -> MCPServer:
         msg = await app.client.get_messages(entity, ids=message_id)
         if msg is None or msg.media is None or msg.file is None:
             raise ValueError("this message has no downloadable file")
-        size = msg.file.size or 0
-        if size > cfg.max_download_mb * 1024 * 1024:
-            raise Denied(f"file is {size} bytes; limit is {cfg.max_download_mb} MB (files.max_download_mb)")
+        limit = cfg.max_download_mb * 1024 * 1024
+        too_big = Denied(f"the file is larger than {cfg.max_download_mb} MB (files.max_download_mb)")
+        if (msg.file.size or 0) > limit:
+            raise too_big
         chat_id = utils.get_peer_id(entity)
         fallback = f"{chat_id}_{message_id}{msg.file.ext or ''}"
         path = unique_path(cfg.download_dir, safe_filename(msg.file.name or "", fallback))
         inside(path, (cfg.download_dir,))
-        saved = await app.client.download_media(msg, file=str(path))
-        if not saved:
-            raise ValueError("Telegram returned no data for this file")
-        path.chmod(0o600)
+        # Opened here, not by Telethon: owner-only from the start, never over an existing file.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                await app.client.download_media(msg, file=fh, progress_callback=stop_after(limit, too_big))
+            if not path.stat().st_size:
+                raise ValueError("Telegram returned no data for this file")
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
         return reply({"path": str(path), "size": path.stat().st_size, "mime": msg.file.mime_type})
 
     # ------------------------------------------------------------------ mentions
@@ -602,6 +610,19 @@ def build_server(app: App) -> MCPServer:
 
     # ------------------------------------------------------------------ writing
 
+    @contextlib.contextmanager
+    def journal_failure(tool: str, **fields: Any):
+        """Journal a write that did not finish. A cancelled one (the client gave up, the server is
+        stopping) may still have reached Telegram, and the journal says so."""
+        try:
+            yield
+        except asyncio.CancelledError:
+            app.audit.write(tool, ok=False, error="cancelled; outcome unknown", **fields)
+            raise
+        except Exception as exc:
+            app.audit.write(tool, ok=False, error=f"{type(exc).__name__}: {exc}", **fields)
+            raise
+
     async def guarded(
         tool: str,
         chat: Any,
@@ -622,11 +643,8 @@ def build_server(app: App) -> MCPServer:
         if not allowed and not await app.send_list.allows(chat_id, tg.resolve_id):
             app.audit.write(tool, ok=False, chat_id=chat_id, denied="not in access.send_to", **details)
             raise Denied(f"chat {chat_id} is not in access.send_to; writing there is not allowed")
-        try:
+        with journal_failure(tool, chat_id=chat_id, **details):
             result = await action(entity)
-        except Exception as exc:
-            app.audit.write(tool, ok=False, chat_id=chat_id, error=f"{type(exc).__name__}: {exc}", **details)
-            raise
         journaled = {k: v for k, v in result.items() if k not in secret}
         app.audit.write(tool, ok=True, chat_id=chat_id, result=journaled, **details)
         return {"chat_id": chat_id, **result}
@@ -653,11 +671,8 @@ def build_server(app: App) -> MCPServer:
         target = reply_to or topic_id
         reply_obj = types.InputReplyToMessage(reply_to_msg_id=target, top_msg_id=topic_id) if target else None
         details = {"text": text, "reply_to": reply_to, "topic_id": topic_id}
-        try:
+        with journal_failure("save_draft", chat_id=chat_id, **details):
             await app.client(functions.messages.SaveDraftRequest(peer=entity, message=text, reply_to=reply_obj))
-        except Exception as exc:
-            app.audit.write("save_draft", ok=False, chat_id=chat_id, error=f"{type(exc).__name__}: {exc}", **details)
-            raise
         app.audit.write("save_draft", ok=True, chat_id=chat_id, **details)
         return reply({"chat_id": chat_id, "saved": True, "cleared": text == ""})
 
@@ -695,7 +710,7 @@ def build_server(app: App) -> MCPServer:
         topic_id: TopicId = None,
     ) -> CallToolResult:
         """Send a local file from an allowed folder. Returns the new message_id."""
-        resolved = inside(Path(path), cfg.send_roots)
+        resolved = not_secret(inside(Path(path), cfg.send_roots), cfg.home)
         if not resolved.is_file():
             raise ValueError(f"{path} is not a file")
         if caption:
@@ -806,6 +821,9 @@ def build_server(app: App) -> MCPServer:
                 reason = stopped = "Telegram has limited invitations from this account; do not retry now"
             except errors.RPCError as exc:
                 reason = f"Telegram refused: {type(exc).__name__}"
+            except OSError as exc:  # the people already added stay in the answer
+                reason = f"no answer from Telegram ({type(exc).__name__}); unknown whether they were added"
+                stopped = "not tried: the connection to Telegram was lost"
             if reason:
                 not_added.append({**person, "reason": reason})
             else:
@@ -826,17 +844,20 @@ def build_server(app: App) -> MCPServer:
         if len(about) > MAX_GROUP_ABOUT:
             raise ValueError(f"about is {len(about)} characters; Telegram's limit is {MAX_GROUP_ABOUT}")
         users = await people(list(members))
-        details = {"title": title, "about": about, "members": [u.id for u in users]}
-        try:
+        details = {"title": title, "about": about}
+        with journal_failure("create_group", **details):
             result = await app.client(functions.channels.CreateChannelRequest(title=title, about=about, megagroup=True))
-        except Exception as exc:
-            app.audit.write("create_group", ok=False, error=f"{type(exc).__name__}: {exc}", **details)
-            raise
         group = result.chats[0]
         chat_id = utils.get_peer_id(group)
+        # From here on the group exists: it is recorded before anything else can fail.
         store.add_created_group(chat_id, title)
-        outcome = await invite(group, users)
-        app.audit.write("create_group", ok=True, chat_id=chat_id, result=outcome, **details)
+        app.audit.write("create_group", ok=True, chat_id=chat_id, **details)
+        outcome = {"added": [], "not_added": []}
+        if users:
+            who = {"members": [u.id for u in users]}
+            with journal_failure("add_members", chat_id=chat_id, **who):
+                outcome = await invite(group, users)
+            app.audit.write("add_members", ok=True, chat_id=chat_id, result=outcome, **who)
         return reply({"chat_id": chat_id, "title": title, **outcome})
 
     @add(WRITE, Access.SEND, enabled=cfg.groups)
@@ -846,7 +867,7 @@ def build_server(app: App) -> MCPServer:
         users = await people(members)
 
         async def action(entity):
-            if isinstance(entity, types.User):
+            if tg.chat_type(entity) not in ("group", "supergroup", "forum"):
                 raise ValueError(f"{chat!r} is not a group")
             return await invite(entity, users)
 

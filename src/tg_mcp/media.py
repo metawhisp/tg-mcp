@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import warnings
+from collections.abc import Callable
 from typing import Any
 
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent
@@ -12,10 +15,23 @@ from PIL import Image
 MAX_SIDE = 1568
 MAX_PDF_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_SOURCE_BYTES = 40 * 1024 * 1024
+MAX_PIXELS = 100_000_000  # a tiny file can unpack to gigabytes
+# What Telegram media really is. Pillow's other decoders would only add attack surface.
+IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF")
 
 
 class MediaError(Exception):
     pass
+
+
+def stop_after(limit: int, error: Exception) -> Callable[[int, int], None]:
+    """Progress callback that aborts a download past ``limit`` bytes, whatever size was announced."""
+
+    def progress(received: int, _total: int) -> None:
+        if received > limit:
+            raise error
+
+    return progress
 
 
 def classify(message: Any) -> str:
@@ -41,9 +57,14 @@ def classify(message: Any) -> str:
 
 def to_image_content(raw: bytes, max_side: int = MAX_SIDE) -> ImageContent:
     try:
-        img = Image.open(io.BytesIO(raw))
-        img.seek(0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)  # MAX_PIXELS is stricter
+            img = Image.open(io.BytesIO(raw), formats=IMAGE_FORMATS)
+        if img.width * img.height > MAX_PIXELS:
+            raise MediaError(f"image is too large to show ({img.width}x{img.height}); use download_file instead")
         img.load()
+    except MediaError:
+        raise
     except Exception as exc:
         raise MediaError(f"not a readable image: {exc}") from None
     if img.mode in ("RGBA", "LA", "P"):
@@ -60,8 +81,6 @@ def to_image_content(raw: bytes, max_side: int = MAX_SIDE) -> ImageContent:
 
 
 def to_pdf_resource(raw: bytes, uri: str) -> EmbeddedResource:
-    if len(raw) > MAX_PDF_BYTES:
-        raise MediaError(f"PDF is {len(raw)} bytes; the limit is {MAX_PDF_BYTES}. Use download_file instead.")
     return EmbeddedResource(
         type="resource",
         resource=BlobResourceContents(uri=uri, mimeType="application/pdf", blob=base64.b64encode(raw).decode()),
@@ -72,18 +91,18 @@ async def fetch_view(client: Any, message: Any, uri: str) -> tuple[str, list[Any
     kind = classify(message)
     if kind == "none":
         raise MediaError("this message has no photo, image, PDF or preview to show")
-    size = message.file.size if message.file else None
-    if kind == "pdf":
-        if size and size > MAX_PDF_BYTES:
-            raise MediaError(f"PDF is {size} bytes; the limit is {MAX_PDF_BYTES}. Use download_file instead.")
-        raw = await client.download_media(message, file=bytes)
-        return kind, [to_pdf_resource(raw, uri)]
-    if kind == "thumb":
-        raw = await client.download_media(message, file=bytes, thumb=-1)
-    else:
-        if kind == "image" and size and size > MAX_IMAGE_SOURCE_BYTES:
-            raise MediaError(f"image is {size} bytes; use download_file instead")
-        raw = await client.download_media(message, file=bytes)
+    limit = MAX_PDF_BYTES if kind == "pdf" else MAX_IMAGE_SOURCE_BYTES
+    too_big = MediaError(f"the file is larger than {limit // 2**20} MB; use download_file instead")
+    if kind in ("pdf", "image") and (message.file.size or 0) > limit:
+        raise too_big
+    raw = await client.download_media(
+        message,
+        file=bytes,
+        thumb=-1 if kind == "thumb" else None,
+        progress_callback=stop_after(limit, too_big),
+    )
     if not raw:
         raise MediaError("Telegram returned no data for this media")
-    return kind, [to_image_content(raw)]
+    if kind == "pdf":
+        return kind, [to_pdf_resource(raw, uri)]
+    return kind, [await asyncio.to_thread(to_image_content, raw)]
