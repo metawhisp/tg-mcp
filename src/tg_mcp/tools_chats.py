@@ -539,7 +539,9 @@ def register(kit: Kit) -> None:
             Literal["mute", "unmute", "kick", "ban", "unban"],
             Field(description="mute: can read but not write; kick: out, may come back; ban: out for good"),
         ],
-        until: Annotated[str | None, Field(description="End of a mute or ban, ISO, 5 minutes to a year ahead; default forever")] = None,
+        until: Annotated[
+            str | None, Field(description="End of a mute or ban, ISO, 5 minutes to a year ahead; default forever")
+        ] = None,
     ) -> CallToolResult:
         """Mute, kick or ban a member of a group or channel the owner runs, or take that back.
         Unmuting gives back only writing, and only unban lets a banned person in again."""
