@@ -17,7 +17,7 @@ from telethon import errors, functions, utils
 from telethon.tl import types
 from test_server import FakeClient, journal, make_app, payload
 
-from tg_mcp import catalog, kit, video
+from tg_mcp import catalog, kit, tools_chats, video
 from tg_mcp.config import Access
 from tg_mcp.server import build_server
 
@@ -230,6 +230,8 @@ VISIBLE = {
     "post_story": {"chat": "@news", "path": "a.jpg", "audience": "everyone"},
     "delete_story": {"chat": "@news", "story_ids": [4]},
     "block_user": {"user": "@friend"},
+    "add_contact": {"user": "@friend", "first_name": "Ann"},
+    "delete_contact": {"user": "@friend"},
     "join_chat": {"chat": "@news"},
     "leave_chat": {"chat": "@news"},
     "answer_join_request": {"chat": FORUM_ID, "user": "@friend", "approve": True},
@@ -244,8 +246,6 @@ OWN = {
     "set_chat_state": {"chat": "@friend", "muted": True},
     "save_folder": {"name": "Family", "add_chats": ["@friend"]},
     "delete_folder": {"folder_id": 2},
-    "add_contact": {"user": "@friend", "first_name": "Ann"},
-    "delete_contact": {"user": "@friend"},
     "set_privacy": {"topic": "bio", "who": "nobody"},
     "edit_profile": {"bio": "new"},
 }
@@ -621,9 +621,9 @@ async def test_joining_by_invitation(with_tools):
     with pytest.raises(ToolError, match="invite link needs"):
         await call(app, "join_chat", chat="https://t.me/+abcdef")
     app, tg = with_tools()
-    invite = SimpleNamespace(title="Club", subscription_pricing=None)
+    invite = SimpleNamespace(title=FORUM.title, subscription_pricing=None)
     tg.client.answers[functions.messages.CheckChatInviteRequest] = invite
-    tg.client.answers[functions.messages.ImportChatInviteRequest] = joined(FORUM)
+    tg.client.answers[functions.messages.ImportChatInviteRequest] = joined(NEWS, FORUM)  # with its linked channel
     assert (await call(app, "join_chat", chat="https://t.me/+abcdef"))["id"] == FORUM_ID
     invite.subscription_pricing = types.StarsSubscriptionPricing(period=1, amount=5)
     with pytest.raises(ToolError, match="never pays"):
@@ -1000,14 +1000,15 @@ async def test_a_message_without_a_date_among_the_scheduled(with_tools):
     assert [m["scheduled_message_id"] for m in out["scheduled"]] == [3]
 
 
-def joined(chat):
-    return types.messages.ChatInviteJoinResultOk(types.Updates([], [], [chat], NOW, 0))
+def joined(*chats):
+    return types.messages.ChatInviteJoinResultOk(types.Updates([], [], list(chats), NOW, 0))
 
 
 async def test_joining_says_what_happened(with_tools):
     app, tg = with_tools()
-    tg.client.answers[functions.channels.JoinChannelRequest] = joined(NEWS)
-    assert (await call(app, "join_chat", chat="@news"))["joined"] is True
+    tg.client.answers[functions.channels.JoinChannelRequest] = joined(FORUM, NEWS)
+    out = await call(app, "join_chat", chat="@news")
+    assert out["joined"] is True and out["title"] == NEWS.title and out.get("id", NEWS_ID) == NEWS_ID
     check = types.messages.ChatInviteJoinResultWebView(7, 1, [make_user(7, username="guard_bot", bot=True)])
     tg.client.answers[functions.channels.JoinChannelRequest] = check
     tg.client.answers[functions.messages.CheckChatInviteRequest] = SimpleNamespace(title="Club")
@@ -1029,7 +1030,7 @@ async def test_joining_says_what_happened(with_tools):
 async def test_no_from_telegram_is_not_a_success(with_tools, request_type, name, args):
     app, tg = with_tools()
     tg.client.answers[request_type] = False
-    with pytest.raises(ToolError, match="Telegram changed nothing"):
+    with pytest.raises(ToolError, match="Telegram answered no"):
         await call(app, name, **args)
     assert journal(app)[-1]["ok"] is False
 
@@ -1037,17 +1038,26 @@ async def test_no_from_telegram_is_not_a_success(with_tools, request_type, name,
 @pytest.mark.parametrize(
     ("request_type", "name", "args", "told"),
     [
-        (functions.messages.ReadDiscussionRequest, "mark_read", {"chat": FORUM_ID, "topic_id": 4, "up_to": 9}, "read"),
-        (functions.channels.ReadHistoryRequest, "mark_read", {"chat": "@news"}, "read"),
-        (functions.contacts.UnblockRequest, "block_user", {"user": "@friend", "blocked": False}, "blocked"),
+        (
+            functions.messages.ReadDiscussionRequest,
+            "mark_read",
+            {"chat": FORUM_ID, "topic_id": 4, "up_to": 9},
+            {"read": True},
+        ),
+        (functions.channels.ReadHistoryRequest, "mark_read", {"chat": "@news"}, {"read": True}),
+        (
+            functions.contacts.UnblockRequest,
+            "block_user",
+            {"user": "@friend", "blocked": False},
+            {"blocked": False, "changed": False},
+        ),
     ],
 )
 async def test_what_is_so_already_is_no_failure(with_tools, request_type, name, args, told):
     """Seen live: Telegram says false to a read mark on a read chat and to unblocking somebody not blocked."""
     app, tg = with_tools()
     tg.client.answers[request_type] = False
-    out = await call(app, name, **args)
-    assert out[told] is (told == "read") and out["changed"] is False
+    assert told.items() <= (await call(app, name, **args)).items()
     assert journal(app)[-1]["ok"] is True
     del tg.client.answers[request_type]
     assert "changed" not in await call(app, name, **args)
@@ -1183,3 +1193,95 @@ async def test_the_waveform_is_read_piece_by_piece_and_a_long_recording_refused(
     monkeypatch.setattr(video, "MAX_VOICE_S", 3)
     with pytest.raises(video.MediaError, match="longer than"):
         video.to_voice(sound, tmp_path / "v.ogg")
+
+
+# -- what the second review found
+
+
+async def test_a_ban_that_waited_too_long_does_not_become_forever(with_tools, monkeypatch):
+    """Telegram takes less than 30 seconds for "forever"."""
+    app, tg = with_tools()
+    soon = (datetime.now(UTC) + timedelta(seconds=65)).isoformat()
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=40)
+
+    def slow(_):
+        monkeypatch.setattr(tools_chats, "datetime", Later)
+        return standing()
+
+    tg.client.answers[functions.channels.GetParticipantRequest] = slow
+    with pytest.raises(ToolError, match="too close"):
+        await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="ban", until=soon)
+    assert changing(tg.client) == []
+
+
+async def test_a_mute_does_not_change_the_end_of_other_restrictions(with_tools):
+    """A member has one end for all restrictions."""
+    app, tg = with_tools()
+    forever = datetime.fromtimestamp(2**31 - 1, UTC)
+    until = datetime.now(UTC).replace(microsecond=0) + timedelta(hours=1)
+    mute = {"chat": FORUM_ID, "user": "@friend", "action": "mute"}
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(
+        types.ChatBannedRights(forever, invite_users=True)
+    )
+    with pytest.raises(ToolError, match=r"invite_users.*one end"):
+        await call(app, "restrict_member", **mute, until=until.isoformat())
+    await call(app, "restrict_member", **mute)
+    assert changing(tg.client)[-1].banned_rights.invite_users
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(
+        types.ChatBannedRights(until, invite_users=True, send_messages=True)
+    )
+    with pytest.raises(ToolError, match="one end"):
+        await call(app, "restrict_member", **mute)
+    await call(app, "restrict_member", **mute, until=until.isoformat())
+    # What nobody may do anyway does not matter: apps copy it into every restriction.
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(
+        types.ChatBannedRights(forever, pin_messages=True, send_messages=True)
+    )
+    monkeyed = FORUM.default_banned_rights
+    FORUM.default_banned_rights = types.ChatBannedRights(None, pin_messages=True)
+    try:
+        await call(app, "restrict_member", **mute, until=until.isoformat())
+    finally:
+        FORUM.default_banned_rights = monkeyed
+
+
+async def test_a_new_contact_needs_the_send_list_and_a_new_name_does_not(with_tools):
+    """They can see that the owner has them in the contacts, and privacy rules may open up to them."""
+    app, tg = with_tools(send_to=("me",))
+    for name, args in (("add_contact", {"first_name": "Ann"}), ("delete_contact", {})):
+        with pytest.raises(ToolError, match=r"not in access\.send_to"):
+            await call(app, name, user="@friend", **args)
+    assert changing(tg.client) == []
+    known = make_user(OTHER_ID, username="friend")
+    known.contact = True
+    tg.by_ref["@friend"] = tg.by_ref[OTHER_ID] = known
+    await call(app, "add_contact", user="@friend", first_name="Ann")
+    assert len(changing(tg.client)) == 1
+
+
+async def test_a_cancelled_scheduled_message_of_another_chat_confirms_nothing(with_tools):
+    app, tg = with_tools()
+    other = types.UpdateDeleteScheduledMessages(types.PeerUser(9), [3])
+    tg.client.answers[functions.messages.DeleteScheduledMessagesRequest] = types.Updates([other], [], [], NOW, 0)
+    out = await call(app, "cancel_scheduled", chat="@friend", scheduled_message_ids=[3])
+    assert out["cancelled"] == [] and out["unknown"] == [3]
+
+
+async def test_a_kick_given_up_halfway_leaves_the_ban_in_the_journal(with_tools):
+    app, tg = with_tools()
+    seen = []
+
+    def once(request):
+        seen.append(request)
+        if len(seen) > 1:
+            raise asyncio.CancelledError
+        return updates()
+
+    tg.client.answers[functions.channels.EditBannedRequest] = once
+    with pytest.raises(asyncio.CancelledError):
+        await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="kick")
+    assert "already changed: banned" in journal(app)[-1]["error"]

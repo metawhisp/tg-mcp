@@ -17,13 +17,14 @@ from telethon.tl import types
 from . import approve, style
 from .config import Access
 from .guard import Denied
-from .kit import READ, WRITE, Kit, check_text, heartbeat, reply, sent
+from .kit import READ, WRITE, Kit, check_text, heartbeat, reply, sent, unscheduled
 from .serialize import SERVICE_ACCOUNTS
 from .telegram import messages_by_owner
 
 MAX_SCAN = 10_000  # messages of a chat looked through for the owner's own
 KEEP_S = 600  # a draft is usually checked several times in a row
 REMINDER_LEAD = timedelta(seconds=15)  # sooner than about ten seconds Telegram sends at once
+MAX_NOTES = 1000  # in Saved Messages after a question, to look for the answer among
 DELIVERY_S = 75.0  # for the reminder to arrive
 
 
@@ -86,12 +87,16 @@ def register(kit: Kit) -> None:
         except (OSError, errors.RPCError) as exc:
             approve.log.warning("the question was not updated: %s", type(exc).__name__)
 
-    async def recall(scheduled_id: int | None) -> None:
+    async def recall(card: approve.Card, scheduled_id: int | None) -> None:
+        """Take the reminder back; if it went out after all, it must not look like an open question."""
         if scheduled_id is not None:
             try:
                 with audit.attempt("send_after_yes", chat_id=kit.me_id, recalled_reminder=scheduled_id) as attempt:
-                    await kit.change(functions.messages.DeleteScheduledMessagesRequest(peer=tg.me, id=[scheduled_id]))
-                    attempt.done()
+                    request = functions.messages.DeleteScheduledMessagesRequest(peer=tg.me, id=[scheduled_id])
+                    gone, went = unscheduled(await kit.change(request), kit.me_id)
+                    attempt.done(result="recalled" if scheduled_id in gone else "sent" if went else "not confirmed")
+                for message_id in went.values():
+                    await set_card(card, message_id, "stopped")
             except (OSError, errors.RPCError) as exc:
                 approve.log.warning("the reminder was not recalled: %s", type(exc).__name__)
 
@@ -104,9 +109,10 @@ def register(kit: Kit) -> None:
         timeout: Annotated[int, Field(ge=60, le=3600, description="Seconds to wait for the answer")] = 900,
     ) -> CallToolResult:
         """Ask the owner first, on their phone: puts the recipient and the exact text into Saved
-        Messages as a reminder and sends the message only when the owner answers it with «да» / yes.
-        «Нет» / no, silence or any other answer, "ok" too, sends nothing; another answer comes back as
-        ``comment``: change the text accordingly and ask again. One question at a time."""
+        Messages as a reminder and sends the message only when the owner answers it with the word it
+        names, «да» or "yes". «Нет» / no, silence or any other answer, "ok" too, sends nothing;
+        another answer comes back as ``comment``: change the text accordingly and ask again. One
+        question at a time."""
         text = approve.as_sent(text)
         check_text(text, approve.MAX_SHOWN)
         entity = await tg.resolve(chat)
@@ -150,8 +156,10 @@ def register(kit: Kit) -> None:
         """Put the question into Saved Messages and wait for what the owner says to it."""
 
         async def latest(after: int = 0) -> list[Any]:
-            """The earliest first: of two answers the first one counts."""
-            return sorted(await client.get_messages(tg.me, limit=100, min_id=after), key=lambda m: m.id)
+            """What came after a message, the earliest first: of two answers the first one counts."""
+            if after:
+                return await client.get_messages(tg.me, limit=MAX_NOTES, min_id=after, reverse=True)
+            return await client.get_messages(tg.me, limit=30)
 
         def answers(m: Any) -> bool:
             return approve.is_answer(m, question.id, kit.me_id) and m.date < card.until
@@ -183,11 +191,11 @@ def register(kit: Kit) -> None:
                     answers,
                     (card.until - now()).total_seconds(),
                 )
-                outcome = approve.verdict(answer.message or "") if answer else "timeout"
-                if outcome == "yes":
+                outcome = "timeout"
+                if answer:
                     # An earlier answer may have come without an update, and this one may be gone again.
                     answer = next((m for m in await latest(question.id) if answers(m)), None)
-                    outcome = approve.verdict(answer.message or "") if answer else "no"
+                    outcome = card.verdict(answer.message or "") if answer else "no"
                 if outcome == "yes":
                     current = await client.get_messages(tg.me, ids=question.id)
                     if current is None or current.message != shown:
@@ -195,7 +203,7 @@ def register(kit: Kit) -> None:
             except BaseException:
                 if question is not None:
                     await asyncio.shield(set_card(card, question.id, stopped))
-                await asyncio.shield(recall(scheduled))
+                await asyncio.shield(recall(card, scheduled))
                 raise
             out = {"outcome": outcome, "question_id": question.id}
             if answer:

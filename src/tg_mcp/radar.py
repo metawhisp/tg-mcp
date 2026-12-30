@@ -240,8 +240,13 @@ def pairs_of(sides: Iterable[tuple[list[int], list[int]]], notes: list[str]) -> 
     any two if both sides are the same list. What few posts share says the most and costs the
     least, so it comes first, and what does not fit into the budget is left out, with a note."""
     pairs: set[tuple[int, int]] = set()
-    for one, other in sorted(sides, key=lambda side: len(side[0]) * len(side[1])):
-        if len(pairs) + len(one) * len(other) > MAX_PAIRS:
+
+    def cost(side: tuple[list[int], list[int]]) -> int:
+        one, other = side
+        return math.comb(len(one), 2) if one is other else len(one) * len(other)
+
+    for one, other in sorted(sides, key=cost):
+        if len(pairs) + cost((one, other)) > MAX_PAIRS:
             note = "too many posts to compare them all: only rarer words, links and reposts were used"
             if note not in notes:
                 notes.append(note)

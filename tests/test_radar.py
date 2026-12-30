@@ -369,3 +369,9 @@ async def test_a_channel_named_twice_is_read_once(followed):
     tg.by_ref["@same"] = tg.by_ref[first]
     out = await look(app, channels=[first, "@same"])
     assert out["channels_read"] == 1 and len(tg.client.asked) == 1
+
+
+def test_the_budget_counts_pairs_and_not_their_double(monkeypatch):
+    monkeypatch.setattr(radar, "MAX_PAIRS", 100)
+    many, notes = list(range(14)), []  # 91 pairs
+    assert len(radar.pairs_of([(many, many)], notes)) == 91 and notes == []

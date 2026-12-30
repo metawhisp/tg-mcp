@@ -292,11 +292,11 @@ full   togglePeerLinkRequestApproval  Answer a chat that asked to join a communi
 
 [contacts]
 login  acceptContact  Share your phone number with somebody who added you
-own    addContact  Add a person to contacts or rename a contact
+full   addContact  Add a person to contacts or rename a contact
 full   block  Block a user
 blind  blockFromReplies  Block somebody who answered you in comments
-full   deleteByPhones  Delete contacts by phone number
-own    deleteContacts  Delete contacts
+blind  deleteByPhones  Delete contacts by phone number
+full   deleteContacts  Delete contacts
 full   editCloseFriends  Change the list of close friends
 login  exportContactToken  Temporary link that adds you as a contact
 money  exportNoPaidMessagesToken  Link that lets people write to you without paying stars

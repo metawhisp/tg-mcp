@@ -79,7 +79,8 @@ class Attempt:
         if exc is None or self._finished:
             return
         if isinstance(exc, asyncio.CancelledError):  # the client gave up or the server is stopping
-            error = "cancelled; outcome unknown"
+            done = getattr(exc, "already_changed", None)
+            error = "cancelled; outcome unknown" + (f"; already changed: {', '.join(done)}" if done else "")
         else:
             error = f"{type(exc).__name__}: {exc}"
         self._finish(False, {"error": error})

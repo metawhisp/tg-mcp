@@ -144,15 +144,21 @@ def test_after_the_answer_the_question_says_what_became_of_it():
 @pytest.mark.parametrize(
     ("said", "expected"),
     [
-        *[(t, "yes") for t in ("да", "Да.", " ДА ", "yes", "Yes!")],
+        *[(t, "yes") for t in ("да", "Да.", " ДА ", "Да!")],
         *[(t, "no") for t in ("нет", "Нет.", "no", "-", "не надо")],
         *[(t, "comment") for t in ("да, но короче", "дай подумать", "", "да нет", "да?", "завтра")],
         # The question names one word that sends; these would be guesses.
-        *[(t, "comment") for t in ("ок", "OK", "+", "👍", "давай", "отправь", "send")],
+        *[(t, "comment") for t in ("ок", "OK", "+", "👍", "давай", "отправь", "send", "yes")],
     ],
 )
 def test_only_a_plain_yes_is_a_yes(said, expected):
-    assert approve.verdict(said) == expected
+    assert card().verdict(said) == expected
+
+
+def test_the_word_that_sends_is_the_one_in_the_question():
+    english = card("see you at five")
+    assert "“yes”" in english.show()[0] and "«да»" in card().show()[0]
+    assert [english.verdict(t) for t in ("Yes!", "да", "no", "нет")] == ["yes", "comment", "no", "no"]
 
 
 def answer(text="да", *, to=100, mid=101, peer=ME, **kw):
@@ -241,10 +247,10 @@ class Phone(FakeClient):
         self.put(question)
         asyncio.get_running_loop().call_soon(self.then, self, question)
 
-    async def get_messages(self, entity, *, ids=None, limit=None, min_id=0, **kw):
+    async def get_messages(self, entity, *, ids=None, limit=None, min_id=0, reverse=False):
         if ids is not None:
             return self.saved.get(ids) or self.messages.get(ids)
-        return [m for i, m in sorted(self.saved.items(), reverse=True) if i > min_id]
+        return [m for i, m in sorted(self.saved.items(), reverse=not reverse) if i > min_id][:limit]
 
     async def edit_message(self, entity, message_id, text, **kw):
         assert utils.get_peer_id(entity) == OWNER_ID
@@ -502,6 +508,27 @@ async def test_the_first_answer_counts_even_if_its_update_was_lost(asks):
     for live in (False, True):
         _, phone, server = asks(refuses_then_agrees(live=live))
         assert (await ask(server))["outcome"] == "no" and phone.out == []
+
+
+async def test_the_first_answer_counts_among_hundreds_of_notes(asks):
+    def busy(phone, question):
+        phone.put(answer("нет", to=question.id, mid=question.id + 1), live=False)
+        for n in range(2, 300):
+            phone.put(make_message("note", id=question.id + n, peer=ME, sender=OWNER_ID, out=True), live=False)
+        phone.put(answer("да", to=question.id, mid=question.id + 300))
+
+    _, phone, server = asks(busy)
+    assert (await ask(server))["outcome"] == "no" and phone.out == []
+
+
+async def test_a_reminder_that_went_out_before_its_recall_is_marked(asks):
+    app, phone, server = asks()
+    phone.deliver = False
+    sent = types.UpdateDeleteScheduledMessages(ME, [9], [140])
+    phone.answers[functions.messages.DeleteScheduledMessagesRequest] = types.Updates([sent], [], [], None, 0)
+    with pytest.raises(ToolError, match="did not deliver"):
+        await ask(server)
+    assert phone.edits[-1].startswith("🚫") and journal(app)[-1]["question_id"] == 140
 
 
 async def test_a_yes_that_was_taken_back_sends_nothing(asks):

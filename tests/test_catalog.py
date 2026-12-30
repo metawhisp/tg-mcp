@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import inspect
 import json
@@ -536,7 +537,7 @@ async def test_automatic_messages_reach_whoever_writes_so_no_list_covers_them(tm
 async def test_no_from_telegram_is_a_failure_in_plain_calls_too(tmp_path):
     server, tg, app = full(tmp_path)
     tg.client.answers[functions.messages.SaveDraftRequest] = False
-    with pytest.raises(ToolError, match="Telegram changed nothing"):
+    with pytest.raises(ToolError, match="Telegram answered no"):
         await run(server, "messages.saveDraft", {"peer": "me", "message": "x"})
     assert journal(app)[-1]["ok"] is False
 
@@ -548,7 +549,7 @@ async def test_no_from_telegram_is_a_failure_in_plain_calls_too(tmp_path):
         ("messages.toggleDialogPin", {"peer": "@friend", "pinned": True}),
         ("folders.editPeerFolders", {"folder_peers": [{"peer": "@friend", "folder_id": 1}]}),
         ("account.updateNotifySettings", {"peer": "@friend", "settings": {"silent": True}}),
-        ("contacts.deleteContacts", {"id": ["@friend"]}),
+        ("contacts.updateContactNote", {"id": "@friend", "note": "x"}),
     ],
 )
 async def test_what_only_the_owner_sees_needs_no_send_list(tmp_path, name, params):
@@ -587,3 +588,34 @@ async def test_the_old_text_of_a_scheduled_message_is_not_taken_from_another_one
     when = "2099-01-01T10:00:00+00:00"
     await run(server, "messages.editMessage", {"peer": "@friend", "id": 5, "message": "at six", "schedule_date": when})
     assert journal(app)[-1]["was"] == [{"message_id": 5, "text": "see you at five"}]
+
+
+async def test_plain_calls_wait_for_a_tool_that_reads_and_writes_back(tmp_path):
+    server, tg, app = full(tmp_path)
+    async with app.changing:
+        waiting = asyncio.create_task(run(server, "messages.updateDialogFilter", {"id": 2}))
+        await asyncio.sleep(0.05)
+        assert tg.client.requests == [] and not waiting.done()
+    await waiting
+    assert len(tg.client.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [
+        ("messages.editMessage", {"peer": "me", "id": 5, "message": "new", "quick_reply_shortcut_id": 7}),
+        ("messages.deleteQuickReplyMessages", {"shortcut_id": 7, "id": [5]}),
+    ],
+)
+async def test_the_old_text_of_a_quick_reply_is_its_own(tmp_path, name, params):
+    server, tg, app = full(tmp_path)
+    tg.client.messages[5] = make_message("another message", id=5)
+    quick = SimpleNamespace(messages=[make_message("back at nine", id=5, out=True)])
+    tg.client.answers[functions.messages.GetQuickReplyMessagesRequest] = quick
+    await run(server, name, params)
+    assert journal(app)[-1]["was"] == [{"message_id": 5, "text": "back at nine"}]
+
+
+@pytest.mark.parametrize("name", ["contacts.addContact", "contacts.deleteContacts"])
+async def test_whom_the_owner_has_in_contacts_is_not_the_owners_secret(name):
+    assert catalog.method(name).rule == "full"

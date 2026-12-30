@@ -219,7 +219,7 @@ async def test_a_supergroup_message_cannot_be_deleted_only_for_oneself(app_with)
 async def test_a_refused_draft_is_not_reported_as_saved(app_with):
     app, tg, _ = app_with(Access.DRAFT)
     tg.client.answers[functions.messages.SaveDraftRequest] = False
-    with pytest.raises(ToolError, match="Telegram changed nothing"):
+    with pytest.raises(ToolError, match="Telegram answered no"):
         await call(app, "save_draft", chat="@friend", text="hi")
     assert journal(app)[-1]["ok"] is False
 

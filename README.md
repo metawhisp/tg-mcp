@@ -107,8 +107,8 @@ send_to = ["me", "@friend", -1001234567890]
 | `full` | everything else an account can do: moderation, folders, contacts, profile, privacy, stories, joining and leaving |
 
 - `send_to` covers whatever other people can see happen in a chat: a message, a vote, a read mark,
-  a ban. What only you see (a muted chat, a folder, a contact's name) needs only the level, and so
-  does your own profile.
+  a ban, a new contact. What only you see (a muted chat, a folder, a contact's name) needs only the
+  level, and so does your own profile.
 - `"me"` is your Saved Messages. `"*"` is every chat: an assistant misled by a message it has
   read could then write to anybody.
 - A `@username` is looked up once and then keeps meaning that account, even if the name is later
@@ -126,9 +126,9 @@ consent. It needs `level = "send"` and `"me"` in `send_to`.
 
 1. The assistant proposes a text. A reminder with the recipient and the exact text arrives in your
    Saved Messages, so your phone can notify you.
-2. Answer that message with "yes" (or "да") before the time it names, and it goes out. "No" or
-   silence sends nothing. Any other answer, even "ok", sends nothing either and goes back to the
-   assistant as a comment.
+2. Answer that message with "yes" before the time it names, and it goes out. (Under a Russian text
+   the question is in Russian and the word is «да».) "No" or silence sends nothing. Any other
+   answer, even "ok", sends nothing either and goes back to the assistant as a comment.
 
 While a question is open, the server writes nothing else into Saved Messages, so the assistant
 cannot answer for you. Another program signed in to your account could: Telegram shows its messages

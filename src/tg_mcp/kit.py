@@ -12,7 +12,7 @@ import functools
 import itertools
 import json
 import logging
-from collections.abc import Awaitable, Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -164,6 +164,9 @@ def steps() -> Iterator[list[str]]:
     done: list[str] = []
     try:
         yield done
+    except asyncio.CancelledError as exc:
+        exc.already_changed = done  # for the journal
+        raise
     except Exception as exc:
         if not done:
             raise
@@ -178,14 +181,22 @@ def steps() -> Iterator[list[str]]:
 def agreed(answer: Any) -> Any:
     """The answer to a change. A bare "false" says that nothing changed, and not why."""
     if answer is False:
-        raise ValueError("Telegram changed nothing: it is so already, or it refused without giving a reason")
+        raise ValueError("Telegram answered no: it is so already, or it refused without giving a reason")
     return answer
 
 
-async def ensured(sending: Awaitable[Any], state: dict[str, Any]) -> dict[str, Any]:
-    """The state a request brings about, for requests that Telegram answers with "false" when it
-    is so already; then with ``changed: false``."""
-    return state if await sending is not False else {**state, "changed": False}
+def unscheduled(answer: Any, chat_id: int) -> tuple[set[int], dict[int, int]]:
+    """What became of scheduled messages of a chat that were to be deleted: the ones taken back,
+    and the ones that had just gone out with the ids they have now."""
+    gone: set[int] = set()
+    went: dict[int, int] = {}
+    for update in updates_in(answer):
+        if isinstance(update, types.UpdateDeleteScheduledMessages) and utils.get_peer_id(update.peer) == chat_id:
+            if update.sent_messages:
+                went.update(zip(update.messages, update.sent_messages, strict=False))
+            else:
+                gone.update(update.messages)
+    return gone, went
 
 
 def updates_in(answer: Any) -> list[Any]:

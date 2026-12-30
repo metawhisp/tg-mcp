@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
 import re
 from datetime import datetime
@@ -40,6 +41,7 @@ CHANGES_TEXT = {
     "messages.editMessage": "peer",
     "messages.deleteMessages": None,
     "messages.deleteScheduledMessages": "peer",
+    "messages.deleteQuickReplyMessages": None,
     "channels.deleteMessages": "channel",
 }
 # What a reading method means when these are left out: from the start, no filter.
@@ -328,10 +330,13 @@ async def run(kit: Kit, method: Method, params: dict[str, Any]) -> dict[str, Any
     if was:
         fields["was"] = was
     # Where a "blind" method writes is not known, so it may be Saved Messages too.
-    with kit.attempt(method.name, {*chats, kit.me_id} if method.rule == "blind" else chats, **fields) as attempt:
-        await builder.upload()
-        result = agreed(await _invoke(kit, request))
-        attempt.done(result=type(result).__name__)
+    where = {*chats, kit.me_id} if method.rule == "blind" else chats
+    # Not in the middle of a tool that reads a folder or somebody's rights and writes them back.
+    async with kit.app.changing if method.level == Access.FULL else contextlib.nullcontext():
+        with kit.attempt(method.name, where, **fields) as attempt:
+            await builder.upload()
+            result = agreed(await _invoke(kit, request))
+            attempt.done(result=type(result).__name__)
     return answer(method, result, kit.me_id)
 
 
@@ -341,7 +346,11 @@ async def texts_before(kit: Kit, method: Method, request: TLRequest) -> list[dic
         return []
     chat = getattr(request, CHANGES_TEXT[method.name] or "", None)
     ids = request.id if isinstance(request.id, list) else [request.id]
-    if method.name == "messages.deleteScheduledMessages" or getattr(request, "schedule_date", None):
+    # Scheduled messages and quick replies have numbers of their own.
+    quick = getattr(request, "quick_reply_shortcut_id", None) or getattr(request, "shortcut_id", None)
+    if quick:
+        found = (await kit.client(functions.messages.GetQuickReplyMessagesRequest(quick, hash=0, id=ids))).messages
+    elif method.name == "messages.deleteScheduledMessages" or getattr(request, "schedule_date", None):
         found = (await kit.client(functions.messages.GetScheduledMessagesRequest(chat, ids))).messages
     else:
         found = await kit.client.get_messages(chat, ids=ids)

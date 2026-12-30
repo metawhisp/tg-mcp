@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import statistics
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
@@ -15,7 +16,7 @@ from telethon.tl import types
 
 from .config import Access
 from .guard import Denied
-from .kit import DESTRUCTIVE, LOCAL, READ, WRITE, Chat, Kit, ensured, fit, new_id, only_group, parse_when, reply, steps
+from .kit import DESTRUCTIVE, LOCAL, READ, WRITE, Chat, Kit, fit, new_id, only_group, parse_when, reply, steps
 from .rawcall import to_json
 from .serialize import display_name, iso, message_link, person_brief
 from .telegram import INVITE_LINK
@@ -25,6 +26,7 @@ FolderKind = Literal["contacts", "non_contacts", "groups", "channels", "bots"]
 FolderSkip = Literal["muted", "read", "archived"]
 # A ban or mute Telegram ends by itself lasts 30 seconds to 366 days; both sides with a margin.
 SHORTEST, LONGEST = timedelta(minutes=1), timedelta(days=365)
+CLOSEST = timedelta(seconds=40)  # when the request goes out, after a wait for other changes
 FOREVER = datetime(2038, 1, 1, tzinfo=UTC)  # what the apps set for "forever"
 MAX_FOLDER_NAME = 12
 STATS_POSTS = 100
@@ -254,7 +256,8 @@ def register(kit: Kit) -> None:
         user: User, first_name: Annotated[str, Field(min_length=1, max_length=64)], last_name: str = ""
     ) -> CallToolResult:
         """Save a person as a contact under a name, or rename a contact. The owner's phone number
-        is not shared with them."""
+        is not shared with them. Whom the owner has in the contacts can show (they become a mutual
+        contact, privacy rules open up), so a new one has to be in access.send_to."""
         person = await kit.person(user)
 
         async def action(_: Any) -> dict[str, Any]:
@@ -265,11 +268,12 @@ def register(kit: Kit) -> None:
             return {"name": f"{first_name} {last_name}".strip()}
 
         details = {"first_name": first_name, "last_name": last_name, "was": display_name(person)}
-        return reply(await kit.guarded("add_contact", person.id, details, action, unseen=True))
+        return reply(await kit.guarded("add_contact", person.id, details, action, unseen=bool(person.contact)))
 
     @add(DESTRUCTIVE, Access.FULL, listed=False)
     async def delete_contact(user: User) -> CallToolResult:
-        """Remove a person from the contacts. The chat with them stays."""
+        """Remove a person from the contacts. The chat with them stays. It can show, as in
+        add_contact, so they have to be in access.send_to."""
         person = await kit.person(user)
 
         async def action(_: Any) -> dict[str, Any]:
@@ -277,7 +281,7 @@ def register(kit: Kit) -> None:
             return {"deleted": display_name(person)}
 
         details = {"name": display_name(person)}
-        return reply(await kit.guarded("delete_contact", person.id, details, action, unseen=True))
+        return reply(await kit.guarded("delete_contact", person.id, details, action))
 
     @add(DESTRUCTIVE, Access.FULL, listed=False)
     async def block_user(
@@ -289,9 +293,10 @@ def register(kit: Kit) -> None:
 
         async def action(entity: Any) -> dict[str, Any]:
             peer, state = utils.get_input_peer(entity), {"name": display_name(entity), "blocked": blocked}
-            if not blocked:
-                return await ensured(client(functions.contacts.UnblockRequest(peer)), state)
-            await kit.change(functions.contacts.BlockRequest(peer))
+            if blocked:
+                await kit.change(functions.contacts.BlockRequest(peer))
+            elif await client(functions.contacts.UnblockRequest(peer)) is False:
+                state["changed"] = False  # Telegram's answer for somebody who was not blocked
             return state
 
         return reply(await kit.guarded("block_user", person.id, {"blocked": blocked}, action))
@@ -322,7 +327,8 @@ def register(kit: Kit) -> None:
             async def action(entity: Any) -> dict[str, Any]:
                 if not isinstance(entity, types.Channel):
                     raise ValueError("this is not a public group or channel")
-                return {"title": entity.title, **await join(functions.channels.JoinChannelRequest(entity))}
+                request = functions.channels.JoinChannelRequest(entity)
+                return {"title": entity.title, **await join(request, lambda c: c.id == entity.id)}
 
             return reply(await kit.guarded("join_chat", chat, {}, action))
         if not kit.app.send_list.any:
@@ -334,12 +340,14 @@ def register(kit: Kit) -> None:
             raise Denied("this link is a paid subscription, and this server never pays")
         title = getattr(about, "title", None) or display_name(getattr(about, "chat", None))
         with kit.app.audit.attempt("join_chat", title=title) as attempt:
-            result = {"title": title, **await join(functions.messages.ImportChatInviteRequest(invite.group(1)))}
+            request = functions.messages.ImportChatInviteRequest(invite.group(1))
+            result = {"title": title, **await join(request, lambda c: c.title == title)}
             attempt.done(result=result)
         return reply(result)
 
-    async def join(request: Any) -> dict[str, Any]:
-        """Ask to be let in, and say what came of it: in, waiting for an admin, or sent to a bot."""
+    async def join(request: Any, is_it: Callable[[Any], bool]) -> dict[str, Any]:
+        """Ask to be let in, and say what came of it: in, waiting for an admin, or sent to a bot.
+        ``is_it`` tells the chat from others in the answer, such as its linked channel."""
         try:
             answer = await kit.change(request)
         except errors.InviteRequestSentError:
@@ -349,8 +357,8 @@ def register(kit: Kit) -> None:
             name = f"@{bot.username}" if getattr(bot, "username", None) else display_name(bot) or answer.bot_id
             why = f"newcomers are checked in an app of the bot {name}; the owner has to join in Telegram themselves"
             return {"joined": False, "note": why}
-        chats = getattr(answer.updates, "chats", None)
-        return {"joined": True, **(kit.brief(chats[0]) if chats else {})}
+        found = [c for c in getattr(answer.updates, "chats", None) or [] if is_it(c)]
+        return {"joined": True, **(kit.brief(found[0]) if len(found) == 1 else {})}
 
     @add(DESTRUCTIVE, Access.FULL, listed=False)
     async def leave_chat(chat: Chat) -> CallToolResult:
@@ -522,7 +530,7 @@ def register(kit: Kit) -> None:
         person = await kit.person(user)
         if until and action not in ("mute", "ban"):
             raise ValueError("until goes only with mute and ban")
-        end = parse_when(until, "until", need_zone=True) if until else None
+        end = parse_when(until, "until", need_zone=True).replace(microsecond=0) if until else None
         if end and not SHORTEST <= end - datetime.now(UTC) <= LONGEST:
             raise ValueError("until must be 1 minute to 365 days ahead: Telegram takes anything else for forever")
         target, name = utils.get_input_peer(person), display_name(person)
@@ -544,6 +552,16 @@ def register(kit: Kit) -> None:
                 raise ValueError(f"{name} is not banned here")
             if now is None and action in ("unmute", "kick"):
                 raise ValueError(f"{name} is not in this chat")
+            if action == "mute" and now and end_of(now) != end:
+                everybody = getattr(entity, "default_banned_rights", None)  # apps copy these into every restriction
+                here = {k for k, v in vars(now).items() if v is True and not getattr(everybody, k, None)}
+                others = sorted(here - {*WRITING})
+                if others:
+                    raise ValueError(
+                        f"{name} has other restrictions too ({', '.join(others)}), "
+                        f"{f'until {iso(end_of(now))}' if end_of(now) else 'forever'}; Telegram keeps one end for all "
+                        "of them: give the same until, or lift them first"
+                    )
             gone = types.ChatBannedRights(until_date=end, view_messages=True)
             orders.extend(
                 {
@@ -559,6 +577,8 @@ def register(kit: Kit) -> None:
         async def run(entity: Any) -> dict[str, Any]:
             if isinstance(entity, types.Chat):
                 await kit.change(functions.messages.DeleteChatUserRequest(entity.id, utils.get_input_user(person)))
+            if end and end - datetime.now(UTC) < CLOSEST:
+                raise ValueError("until is too close by now: Telegram takes less than 30 seconds for forever")
             with steps() as done:
                 for rights in orders:
                     await kit.change(functions.channels.EditBannedRequest(entity, target, rights))
@@ -731,6 +751,12 @@ def register(kit: Kit) -> None:
             if key not in posts or (m.message and not posts[key].message):
                 posts[key] = m
         return list(posts.values())
+
+
+def end_of(rights: types.ChatBannedRights) -> datetime | None:
+    """When a member's restrictions end; None for never, which Telegram writes as 1970 or 2038."""
+    until = rights.until_date
+    return until if until and until.year > 1970 and until < FOREVER else None
 
 
 def writing(rights: types.ChatBannedRights, *, closed: bool, until: datetime | None) -> types.ChatBannedRights:

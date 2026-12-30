@@ -27,15 +27,15 @@ log = logging.getLogger("tg_mcp.approve")
 MAX_SHOWN = 3500  # characters; the rest of Telegram's 4096 is for the question around the text
 POLL_S = 20.0  # how often the chat itself is read in case a live update got lost
 FETCH_S = 10.0  # one such look may take this long
-YES = frozenset({"да", "yes"})  # the word the question names and no other, or its "any other answer" is a lie
 NO = frozenset({"нет", "не надо", "отмена", "no", "cancel", "-", "👎"})
 
 RU = {
+    "yes": "да",
     "ask": "✉️ Отправить это от твоего имени? №{code}",
     "to": "Кому: {who}",
     "stranger": "Этого человека нет в твоих контактах",
     "reply": "В ответ на: «{quote}»",
-    "how": "Ответь на это сообщение «да» до {time}, и оно уйдёт. «Нет» отменит. "
+    "how": "Ответь на это сообщение «{yes}» до {time}, и оно уйдёт. «Нет» отменит. "
     "Любой другой ответ отменит отправку и вернётся ассистенту как замечание.",
     "sent": "✅ Отправлено в {time}",
     "no": "🚫 Не отправлено: отказ",
@@ -50,11 +50,12 @@ RU = {
     "channel": "канал",
 }
 EN = {
+    "yes": "yes",
     "ask": "✉️ Send this in your name? #{code}",
     "to": "To: {who}",
     "stranger": "This person is not in your contacts",
     "reply": "In reply to: “{quote}”",
-    "how": "Answer this message with “yes” before {time} and it goes out. “No” cancels it. "
+    "how": "Answer this message with “{yes}” before {time} and it goes out. “No” cancels it. "
     "Any other answer cancels it too and goes back to the assistant as a comment.",
     "sent": "✅ Sent at {time}",
     "no": "🚫 Not sent: refused",
@@ -118,10 +119,16 @@ class Card:
         if self.quote is not None:
             head.append(w["reply"].format(quote=tidy(self.quote, 100)))
         before = "\n".join(head) + "\n\n"
-        after = "" if outcome else "\n\n" + w["how"].format(time=when)
+        after = "" if outcome else "\n\n" + w["how"].format(time=when, yes=w["yes"])
         length = len(helpers.add_surrogate(self.text))
         frame = types.MessageEntityBlockquote(offset=len(helpers.add_surrogate(before)), length=length)
         return before + self.text + after, [frame]
+
+    def verdict(self, text: str) -> str:
+        """yes, no, or comment for anything that is not plainly one of the two. Only the one word
+        that the question names is a yes: it promises that any other answer sends nothing."""
+        said = " ".join(text.lower().split()).rstrip(".!) ")
+        return "yes" if said == self.words["yes"] else "no" if said in NO else "comment"
 
     def is_asked_in(self, message: Any) -> bool:
         """Whether a message in Saved Messages is this question; its first line has the code."""
@@ -150,12 +157,6 @@ def whole_minute(moment: datetime) -> datetime:
     """The end of the minute: the question shows hours and minutes, and what it shows must hold."""
     cut = moment.replace(second=0, microsecond=0)
     return cut if cut == moment else cut + timedelta(minutes=1)
-
-
-def verdict(text: str) -> str:
-    """yes, no, or comment for anything that is not plainly one of the two."""
-    said = " ".join(text.lower().split()).rstrip(".!) ")
-    return "yes" if said in YES else "no" if said in NO else "comment"
 
 
 async def watch(

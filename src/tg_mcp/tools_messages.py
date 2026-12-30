@@ -22,12 +22,11 @@ from .kit import (
     MessageId,
     TopicId,
     check_text,
-    ensured,
     fit,
     is_forum,
     reply,
     sent,
-    updates_in,
+    unscheduled,
 )
 from .serialize import (
     button_brief,
@@ -121,10 +120,10 @@ def register(kit: Kit) -> None:
                 if last is None:
                     newest = await client.get_messages(entity, limit=1, reply_to=topic_id)
                     last = newest[0].id if newest else topic_id
-                reading = client(functions.messages.ReadDiscussionRequest(entity, topic_id, last))
+                await client(functions.messages.ReadDiscussionRequest(entity, topic_id, last))
             else:
-                reading = client.send_read_acknowledge(entity, max_id=up_to or 0, clear_mentions=up_to is None)
-            return await ensured(reading, {"read": True})
+                await client.send_read_acknowledge(entity, max_id=up_to or 0, clear_mentions=up_to is None)
+            return {"read": True}  # Telegram's "false" here means that it was read already
 
         def broadcast(entity: Any) -> bool:
             return bool(getattr(entity, "broadcast", False))
@@ -358,14 +357,11 @@ def register(kit: Kit) -> None:
 
         async def action(entity: Any) -> dict[str, Any]:
             answer = await kit.change(functions.messages.DeleteScheduledMessagesRequest(entity, scheduled_message_ids))
-            gone, went = set(), set()
-            for update in updates_in(answer):
-                if isinstance(update, types.UpdateDeleteScheduledMessages):
-                    (went if update.sent_messages else gone).update(update.messages)
+            gone, went = unscheduled(answer, utils.get_peer_id(entity))
             out = {"cancelled": [i for i in scheduled_message_ids if i in gone]}
             if already := [i for i in scheduled_message_ids if i in went]:
                 out["already_sent"] = already
-            if unknown := [i for i in scheduled_message_ids if i not in gone | went]:
+            if unknown := [i for i in scheduled_message_ids if i not in gone and i not in went]:
                 out |= {"unknown": unknown, "note": "Telegram did not confirm some of them; see list_scheduled"}
             return out
 
