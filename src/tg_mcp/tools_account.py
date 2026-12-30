@@ -11,7 +11,7 @@ from telethon import functions, utils
 from telethon.tl import types
 
 from .config import Access
-from .kit import DESTRUCTIVE, READ, Kit, reply
+from .kit import DESTRUCTIVE, READ, Kit, reply, steps
 from .serialize import display_name, iso
 
 Topic = Literal[
@@ -81,7 +81,10 @@ def register(kit: Kit) -> None:
         for topic, key in KEYS.items():
             rules[topic] = rules_brief(await client(functions.account.GetPrivacyRequest(key())))
         settings = await client(functions.account.GetGlobalPrivacySettingsRequest())
-        return reply({"rules": rules, "switches": {k: bool(getattr(settings, f)) for k, f in SWITCHES.items()}})
+        return reply({"rules": rules, "switches": switches_brief(settings, SWITCHES)})
+
+    def switches_brief(settings: Any, names: Any) -> dict[str, bool]:
+        return {name: bool(getattr(settings, SWITCHES[name])) for name in names}
 
     @add(DESTRUCTIVE, Access.FULL, listed=False)
     async def set_privacy(
@@ -108,19 +111,27 @@ def register(kit: Kit) -> None:
         if topic is None and not switches:
             raise ValueError("nothing to change; give topic and who, or a switch")
         out: dict[str, Any] = {}
-        if topic is not None:
-            out["rule"] = await change_rule(topic, who, await kit.people(list(always)), await kit.people(list(never)))
-        if switches:
-            # Telegram replaces all switches at once, so the others are read first and sent back.
-            settings = await client(functions.account.GetGlobalPrivacySettingsRequest())
-            was = {k: bool(getattr(settings, SWITCHES[k])) for k in switches}
-            for name, on in switches.items():
-                setattr(settings, SWITCHES[name], on or None)
-            with kit.app.audit.attempt("set_privacy", switches=switches, was=was) as attempt:
-                await client(functions.account.SetGlobalPrivacySettingsRequest(settings))
-                attempt.done()
-            out["switches"] = switches
+        open_to, closed_to = await kit.people(list(always)), await kit.people(list(never))
+        async with kit.app.changing:
+            with steps() as done:
+                if topic is not None:
+                    out["rule"] = await change_rule(topic, who, open_to, closed_to)
+                    done.append(f"the rule for {topic}")
+                if switches:
+                    out["switches"] = await change_switches(switches)
         return reply(out)
+
+    async def change_switches(switches: dict[str, bool]) -> dict[str, bool]:
+        """Telegram replaces all switches at once, so the others are read first and sent back.
+        Returns what they are now: one that needs Premium may stay as it was."""
+        settings = await client(functions.account.GetGlobalPrivacySettingsRequest())
+        was = switches_brief(settings, switches)
+        for name, on in switches.items():
+            setattr(settings, SWITCHES[name], on or None)
+        with kit.app.audit.attempt("set_privacy", switches=switches, was=was) as attempt:
+            now = await kit.change(functions.account.SetGlobalPrivacySettingsRequest(settings))
+            attempt.done(result=switches_brief(now, switches))
+        return switches_brief(now, switches)
 
     async def change_rule(topic: str, who: str, always: list[Any], never: list[Any]) -> dict[str, Any]:
         key = KEYS[topic]()
@@ -137,7 +148,7 @@ def register(kit: Kit) -> None:
         was = rules_brief(await client(functions.account.GetPrivacyRequest(key)))
         details = {"always": [u.id for u in always], "never": [u.id for u in never]}
         with kit.app.audit.attempt("set_privacy", topic=topic, who=who, **details, was=was) as attempt:
-            now = rules_brief(await client(functions.account.SetPrivacyRequest(key, rules)))
+            now = rules_brief(await kit.change(functions.account.SetPrivacyRequest(key, rules)))
             attempt.done(result=now)
         return {"topic": topic, "was": was, "now": now}
 
@@ -160,12 +171,14 @@ def register(kit: Kit) -> None:
         with kit.app.audit.attempt(
             "edit_profile", **texts, photo=str(picture) if picture else None, was=was
         ) as attempt:
-            if texts:
-                request = functions.account.UpdateProfileRequest(first_name=first_name, last_name=last_name, about=bio)
-                await client(request)
-            if picture:
-                handle = await client.upload_file(str(picture))
-                await client(functions.photos.UploadProfilePhotoRequest(file=handle))
+            with steps() as done:
+                if texts:
+                    names = {"first_name": first_name, "last_name": last_name}
+                    await kit.change(functions.account.UpdateProfileRequest(**names, about=bio))
+                    done.append("name and bio")
+                if picture:
+                    handle = await client.upload_file(str(picture))
+                    await kit.change(functions.photos.UploadProfilePhotoRequest(file=handle))
             attempt.done()
         return reply({"changed": sorted(texts) + (["photo"] if picture else []), "was": was})
 

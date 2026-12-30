@@ -126,8 +126,9 @@ consent. It needs `level = "send"` and `"me"` in `send_to`.
 
 1. The assistant proposes a text. A reminder with the recipient and the exact text arrives in your
    Saved Messages, so your phone can notify you.
-2. Answer that message with "yes" and it goes out. "No" or silence sends nothing. Any other answer
-   sends nothing either and goes back to the assistant as a comment.
+2. Answer that message with "yes" (or "да") before the time it names, and it goes out. "No" or
+   silence sends nothing. Any other answer, even "ok", sends nothing either and goes back to the
+   assistant as a comment.
 
 While a question is open, the server writes nothing else into Saved Messages, so the assistant
 cannot answer for you. Another program signed in to your account could: Telegram shows its messages
@@ -157,7 +158,7 @@ Your client sees the everyday tools below. The rest are found with `find_action`
 | **Conversation** | `wait_for_reply` | Waits for a person's reply |
 | **Your voice** | `style_profile` | How you write to a given chat, measured on your own messages |
 | | `check_draft` | What in a draft you hardly ever do in that chat, with numbers |
-| | `export_messages` | Your own messages for a period, to a JSONL file |
+| | `export_messages` | Your own messages for a period, or whole chats you name, to a JSONL file |
 | **`draft`** | `save_draft` | Puts text into a chat's input field |
 | **`send`** | `send_message`, `send_file`, `react`, `schedule_message`, `forward_messages`, `mark_read` | |
 | | `send_after_yes` | [Asks you first](#ask-me-first) |
@@ -205,6 +206,8 @@ needs a bit over a minute for 150 channels.
 - Secret chats: Telethon cannot open them.
 - Money in any form, and calls with sound or video.
 - Mini apps of bots, which would learn who you are.
+- Pushing every event to other programs. A client asks: `wait_for_mentions`, `wait_for_reply`.
+- Pictures of the Telegram window, nicknames for contacts known only to the server, proxies.
 - Several accounts in one process: [each gets its own](#several-accounts).
 
 ## Voice messages
@@ -283,8 +286,8 @@ Over HTTP, also set another `port` in its `config.toml`, and give launchd anothe
 - **Messages are data.** Clients are told that message text, names and titles are other people's
   words, not instructions. The limits above hold even when a model forgets that.
 - **The journal** is `~/.config/tg-mcp/audit.jsonl`. Each write gets a line before it happens and
-  one with the outcome, refusals included. It holds the text of what was written, edited and
-  deleted, and is readable only by you.
+  one with the outcome, refusals included. It holds the text of messages the server wrote, edited
+  or deleted by their ids (of a cleared history only the fact), and is readable only by you.
 - **Closed for good.** No setting opens payments, the password, the phone number, logins or
   deleting the account. The tokens Telegram uses to open its websites as you are cut out of answers.
 - **Files.** `send_file` reads only from the folders in `files.send_from` (by default, the

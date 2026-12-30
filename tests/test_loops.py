@@ -116,7 +116,7 @@ def test_how_fast_each_side_answers():
     t0 = datetime(2026, 12, 1, 9, tzinfo=UTC)
 
     def at(minutes, out):
-        return SimpleNamespace(date=t0 + timedelta(minutes=minutes), out=out)
+        return make_message("ага", out=out, date=t0 + timedelta(minutes=minutes))
 
     talked = [at(0, False), at(3, False), at(10, True), at(40, False), at(42, True)]
     assert loops.reply_minutes(talked) == {"owner": 6.0, "them": 30.0}
@@ -285,3 +285,22 @@ async def test_a_dossier_is_about_a_person(chats):
     for ref in ("me", -9, 777000):
         with pytest.raises(ToolError):
             await look(app, "dossier", person=ref)
+
+
+def test_an_answer_after_a_night_is_an_answer_and_a_new_talk_is_not():
+    t0 = datetime(2026, 12, 1, 22, tzinfo=UTC)
+
+    def at(hours, out, text, mid=0, answers=None):
+        header = types.MessageReplyHeader(reply_to_msg_id=answers) if answers else None
+        return (
+            make_message(text, id=mid, out=out, date=t0 + timedelta(hours=hours))
+            if not header
+            else (make_message(text, id=mid, out=out, date=t0 + timedelta(hours=hours), reply_to=answers))
+        )
+
+    asked = [at(0, False, "когда встреча?"), at(11, True, "в пять")]
+    assert loops.reply_minutes(asked)["owner"] == 660.0 and loops.started_by(asked) == {"owner": 0, "them": 0}
+    fresh = [at(0, False, "спасибо, пока"), at(11, True, "привет, есть новости")]
+    assert loops.reply_minutes(fresh)["owner"] is None and loops.started_by(fresh) == {"owner": 1, "them": 0}
+    quoted = [at(0, False, "спасибо, пока", mid=7), at(11, True, "и тебе", answers=7)]
+    assert loops.reply_minutes(quoted)["owner"] == 660.0 and loops.started_by(quoted) == {"owner": 0, "them": 0}

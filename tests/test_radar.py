@@ -349,3 +349,23 @@ async def test_a_link_to_a_post_is_known_even_if_its_channel_was_not_asked_about
     out = payload(await server.call_tool("channel_radar", {"channels": ["@first", "@second"]}))
     (story,) = out["stories"]
     assert story["first"]["message_id"] == 5 and story["then"][0]["why"] == "link"
+
+
+def test_what_many_posts_share_is_left_out_first_when_there_is_too_much_to_compare(background, monkeypatch):
+    owls = [post(n, 1, text) for n, text in enumerate(OWL, 1)]
+    crowd = [post(20 + n, 1, FILLER[n], links={"example.com/everywhere"}) for n in range(40)]
+    notes = []
+    found = radar.stories([*owls, *crowd], [*background, *owls, *crowd], notes)
+    assert notes == [] and max(len(s.posts) for s in found) == 40
+    monkeypatch.setattr(radar, "MAX_PAIRS", 400)
+    found = radar.stories([*owls, *crowd], [*background, *owls, *crowd], notes)
+    assert max(len(s.posts) for s in found) == 3, "the owl, told in rare words, is still one story"
+    assert len(notes) == 1 and "too many posts" in notes[0]
+
+
+async def test_a_channel_named_twice_is_read_once(followed):
+    app, tg = followed
+    first = [*tg.by_ref][-1]
+    tg.by_ref["@same"] = tg.by_ref[first]
+    out = await look(app, channels=[first, "@same"])
+    assert out["channels_read"] == 1 and len(tg.client.asked) == 1

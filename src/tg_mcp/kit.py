@@ -11,6 +11,7 @@ import contextlib
 import functools
 import itertools
 import json
+import logging
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -35,6 +36,8 @@ from .serialize import topic_id as topic_of
 from .store import Store
 from .telegram import ChatNotFound, Telegram
 from .transcribe import TranscribeError, Transcriber
+
+log = logging.getLogger("tg_mcp.kit")
 
 MAX_TEXT = 4096
 MAX_CAPTION = 1024
@@ -68,6 +71,9 @@ class App:
         self.audit = AuditLog(cfg.audit_path)
         self.send_list = SendList(cfg.send_to, store)
         self.question = Question()
+        # Folders, privacy switches and rights are read, changed and sent back whole: one at a time,
+        # or two calls at once would undo each other.
+        self.changing = asyncio.Lock()
         self.transcriber = Transcriber(cfg, store)
         self.exports: dict[str, ExportJob] = {}
         self.export_tasks: set[asyncio.Task] = set()
@@ -116,6 +122,19 @@ def fit(items: list[dict[str, Any]], room: int = MAX_ANSWER) -> list[dict[str, A
     return items
 
 
+def explain(exc: Exception) -> str | None:
+    """An expected failure in words; None for one that is a mistake in this server."""
+    if isinstance(exc, (ChatNotFound, Denied, MediaError, TranscribeError, ValueError)):
+        return str(exc)
+    if isinstance(exc, errors.FloodWaitError):
+        return f"Telegram rate limit: retry in {exc.seconds} s"
+    if isinstance(exc, errors.RPCError):
+        return f"Telegram refused: {type(exc).__name__} ({exc.message})"
+    if isinstance(exc, OSError):  # no connection, no disk space, no permission
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def tool_errors(fn: Callable) -> Callable:
     """Turn expected failures into readable tool errors instead of stack traces."""
 
@@ -125,16 +144,55 @@ def tool_errors(fn: Callable) -> Callable:
             return await fn(*args, **kwargs)
         except ToolError:
             raise
-        except (ChatNotFound, Denied, MediaError, TranscribeError, ValueError) as exc:
-            raise ToolError(str(exc)) from None
-        except errors.FloodWaitError as exc:
-            raise ToolError(f"Telegram rate limit: retry in {exc.seconds} s") from None
-        except errors.RPCError as exc:
-            raise ToolError(f"Telegram refused: {type(exc).__name__} ({exc.message})") from None
-        except OSError as exc:  # no connection, no disk space, no permission
-            raise ToolError(f"{type(exc).__name__}: {exc}") from None
+        except Exception as exc:
+            why = explain(exc)
+            if why is None:
+                raise
+            raise ToolError(why) from None
 
     return wrapper
+
+
+class PartlyDone(ValueError):
+    """A change of several requests that stopped in the middle."""
+
+
+@contextlib.contextmanager
+def steps() -> Iterator[list[str]]:
+    """For a change that takes several requests: the body appends the name of each one done. When a
+    later one fails, the error names them, and so does the journal."""
+    done: list[str] = []
+    try:
+        yield done
+    except Exception as exc:
+        if not done:
+            raise
+        why = explain(exc)
+        if why is None:
+            log.exception("a change stopped in the middle")
+        partly = PartlyDone(f"{why or type(exc).__name__}; already changed: {', '.join(done)}")
+        partly.journaled = getattr(exc, "journaled", False)
+        raise partly from exc
+
+
+def agreed(answer: Any) -> Any:
+    """The answer to a change. A bare "false" is how Telegram refuses without giving a reason."""
+    if answer is False:
+        raise ValueError("Telegram answered no and gave no reason; nothing was changed")
+    return answer
+
+
+def updates_in(answer: Any) -> list[Any]:
+    """The updates in the answer to a change, in whichever of its shapes Telegram sent them."""
+    if isinstance(answer, types.UpdateShort):
+        return [answer.update]
+    return list(getattr(answer, "updates", None) or [])
+
+
+def new_id(answer: Any, kind: type, request: Any) -> int | None:
+    """The id Telegram gave to what a request created. Updates about other things may come along."""
+    mine = (u.id for u in updates_in(answer) if isinstance(u, kind) and u.random_id == request.random_id)
+    return next(mine, None)
 
 
 def parse_when(value: str, name: str, *, need_zone: bool = False) -> datetime:
@@ -257,15 +315,22 @@ class Kit:
             raise Denied("messages from Telegram itself can contain a login code and are not shown")
         return entity, msg
 
+    async def listing(self, request: Any) -> Any | None:
+        """The answer to a request for a whole list, with hash=0; None if the list is empty. The hash
+        of an empty list is 0 too, so for one Telegram may answer that nothing has changed."""
+        answer = await self.client(request)
+        return None if type(answer).__name__.endswith("NotModified") else answer
+
     async def full_chat(self, entity: Any) -> Any:
-        """What only the full info of a group or channel says: description, limits, video chat."""
+        """What only the full info of a group or channel says: ``full_chat`` with the description,
+        limits and video chat, and in ``chats`` the chat itself as it is now."""
         if isinstance(entity, types.Channel):
             request = functions.channels.GetFullChannelRequest(entity)
         elif isinstance(entity, types.Chat):
             request = functions.messages.GetFullChatRequest(entity.id)
         else:
             raise ValueError(f"{display_name(entity)!r} is not a group or channel")
-        return (await self.client(request)).full_chat
+        return await self.client(request)
 
     async def person(self, ref: str | int) -> types.User:
         entity = await self.tg.resolve(ref)
@@ -280,10 +345,14 @@ class Kit:
 
     # -- writing --------------------------------------------------------------
 
+    async def change(self, request: Any) -> Any:
+        """Send a request that changes something, and take no for no."""
+        return agreed(await self.client(request))
+
     async def check_target(self, tool: str, entity: Any, details: dict[str, Any], *, created_groups=False) -> int:
         """The chat id, if this server may write there."""
         chat_id = utils.get_peer_id(entity)
-        allowed = created_groups and self.store.is_created_group(chat_id)
+        allowed = created_groups and self.cfg.groups and self.store.is_created_group(chat_id)
         if not allowed and not await self.app.send_list.allows(chat_id, self.tg.resolve_id):
             denied = Denied(f"chat {chat_id} is not in access.send_to; writing there is not allowed")
             self.app.audit.refused(tool, denied, **{**details, "chat_id": chat_id})
@@ -318,8 +387,8 @@ class Kit:
         """Resolve the chat, enforce the send list, run the action between two journal lines.
 
         ``before`` checks the target and returns what the first journal line should keep of it;
-        ``created_groups`` also admits groups this server created; ``secret`` names result
-        fields that must not reach the journal; ``unseen`` is for what only the owner can see,
+        ``created_groups`` also admits groups this server created, as long as access.groups is on;
+        ``secret`` names result fields that must not reach the journal; ``unseen`` is for what only the owner can see,
         like a muted chat: the send list is about what other people see.
         """
         entity = await self.tg.resolve(chat)
@@ -363,7 +432,7 @@ class Kit:
         request = functions.messages.SendMediaRequest(
             peer=entity, media=media, message="", reply_to=header, silent=silent or None
         )
-        return sent(self.client._get_response_message(request, await self.client(request), entity))
+        return sent(self.client._get_response_message(request, await self.change(request), entity))
 
     def local_file(self, path: str) -> Path:
         """A file the owner allows to be sent."""

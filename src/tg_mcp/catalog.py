@@ -32,9 +32,11 @@ LEVELS = {
     "read": Access.READ,
     "draft": Access.DRAFT,
     "send": Access.SEND,
+    "own": Access.FULL,
     "full": Access.FULL,
     "blind": Access.FULL,
 }
+UNSEEN = frozenset({"read", "draft", "own"})  # nobody but the owner sees it, so no send list applies
 CLOSED = {
     "money": "it is about money, and this server never touches money",
     "login": "it could give the account away or lock its owner out",

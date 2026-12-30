@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import OTHER_ID, OWNER_ID, make_message
@@ -238,9 +239,6 @@ async def test_reading_needs_no_level_and_changing_needs_its_own(tmp_path):
         ("messages.createChat", {"users": ["@friend"], "title": "x"}),
         ("messages.editChatTitle", {"chat_id": -55, "title": "x"}),
         ("contacts.editCloseFriends", {"id": ["@friend"]}),
-        ("folders.editPeerFolders", {"folder_peers": [{"peer": "@friend", "folder_id": 1}]}),
-        ("messages.toggleDialogPin", {"peer": "@friend", "pinned": True}),
-        ("account.updateNotifySettings", {"peer": "@friend", "settings": {"silent": True}}),
         (
             "account.setPrivacy",
             {
@@ -533,3 +531,59 @@ async def test_automatic_messages_reach_whoever_writes_so_no_list_covers_them(tm
         with pytest.raises(ToolError, match="send_to"):
             await run(server, name)
     assert tg.client.requests == []
+
+
+async def test_no_from_telegram_is_a_failure_in_plain_calls_too(tmp_path):
+    server, tg, app = full(tmp_path)
+    tg.client.answers[functions.messages.SaveDraftRequest] = False
+    with pytest.raises(ToolError, match="Telegram answered no"):
+        await run(server, "messages.saveDraft", {"peer": "me", "message": "x"})
+    assert journal(app)[-1]["ok"] is False
+
+
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [
+        ("messages.saveDraft", {"peer": "@friend", "message": "x"}),
+        ("messages.toggleDialogPin", {"peer": "@friend", "pinned": True}),
+        ("folders.editPeerFolders", {"folder_peers": [{"peer": "@friend", "folder_id": 1}]}),
+        ("account.updateNotifySettings", {"peer": "@friend", "settings": {"silent": True}}),
+        ("contacts.deleteContacts", {"id": ["@friend"]}),
+    ],
+)
+async def test_what_only_the_owner_sees_needs_no_send_list(tmp_path, name, params):
+    """The same rule as in save_draft and set_chat_state."""
+    server, tg, app = full(tmp_path, Access.FULL, send_to=())
+    await run(server, name, params)
+    assert len(tg.client.requests) == 1 and journal(app)[-1]["ok"] is True
+    server, tg, app = full(tmp_path, Access.READ, send_to=())
+    with pytest.raises(ToolError):
+        await run(server, name, params)
+    assert tg.client.requests == []
+
+
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [
+        ("messages.editMessage", {"peer": "@friend", "id": 5, "message": "new"}),
+        ("messages.deleteMessages", {"id": [5]}),
+        ("channels.deleteMessages", {"channel": "@news", "id": [5]}),
+    ],
+)
+async def test_the_journal_keeps_the_text_a_plain_call_changes_or_deletes(tmp_path, name, params):
+    server, tg, app = full(tmp_path)
+    tg.client.messages[5] = make_message("old words", id=5, peer=types.PeerUser(OTHER_ID))
+    await run(server, name, params)
+    lines = [json.loads(line) for line in app.cfg.audit_path.read_text().splitlines()]
+    assert lines[0]["ok"] is None and lines[0]["was"] == [{"message_id": 5, "text": "old words"}]
+
+
+async def test_the_old_text_of_a_scheduled_message_is_not_taken_from_another_one(tmp_path):
+    """Scheduled messages have numbers of their own."""
+    server, tg, app = full(tmp_path)
+    tg.client.messages[5] = make_message("another message", id=5)
+    waiting = SimpleNamespace(messages=[make_message("see you at five", id=5, out=True)])
+    tg.client.answers[functions.messages.GetScheduledMessagesRequest] = waiting
+    when = "2099-01-01T10:00:00+00:00"
+    await run(server, "messages.editMessage", {"peer": "@friend", "id": 5, "message": "at six", "schedule_date": when})
+    assert journal(app)[-1]["was"] == [{"message_id": 5, "text": "see you at five"}]

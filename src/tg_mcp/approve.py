@@ -14,7 +14,7 @@ import re
 import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from telethon import errors, helpers
@@ -26,7 +26,8 @@ log = logging.getLogger("tg_mcp.approve")
 
 MAX_SHOWN = 3500  # characters; the rest of Telegram's 4096 is for the question around the text
 POLL_S = 20.0  # how often the chat itself is read in case a live update got lost
-YES = frozenset({"да", "ок", "давай", "отправь", "отправляй", "yes", "ok", "send", "+", "👍"})
+FETCH_S = 10.0  # one such look may take this long
+YES = frozenset({"да", "yes"})  # the word the question names and no other, or its "any other answer" is a lie
 NO = frozenset({"нет", "не надо", "отмена", "no", "cancel", "-", "👎"})
 
 RU = {
@@ -145,6 +146,12 @@ def is_answer(message: Any, question_id: int, owner_id: int) -> bool:
     )
 
 
+def whole_minute(moment: datetime) -> datetime:
+    """The end of the minute: the question shows hours and minutes, and what it shows must hold."""
+    cut = moment.replace(second=0, microsecond=0)
+    return cut if cut == moment else cut + timedelta(minutes=1)
+
+
 def verdict(text: str) -> str:
     """yes, no, or comment for anything that is not plainly one of the two."""
     said = " ".join(text.lower().split()).rstrip(".!) ")
@@ -166,7 +173,7 @@ async def watch(
             batch = [await asyncio.wait_for(queue.get(), min(poll, left))]
         except TimeoutError:
             try:
-                batch = await fetch()
+                batch = await asyncio.wait_for(fetch(), FETCH_S)
             except (OSError, errors.RPCError) as exc:  # the next look may work
                 log.warning("Saved Messages could not be read: %s", type(exc).__name__)
                 batch = []

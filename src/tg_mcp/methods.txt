@@ -3,9 +3,10 @@
 # One line: rule, method, what it does (the words `find_action` searches).
 #
 #   read    nobody can notice it and nothing changes
-#   draft   level draft
+#   draft   level draft; only the owner sees it
 #   send    level send; every chat in the fields must be in access.send_to
-#   full    level full; the same
+#   own     level full; only the owner sees it, so access.send_to does not matter
+#   full    level full; every chat in the fields must be in access.send_to
 #   blind   level full and send_to = ["*"]: it reaches people or chats, or makes Telegram open
 #           an address, without naming them in a way the server can check
 #
@@ -104,7 +105,7 @@ login  resetWebAuthorization  Log out of one website
 login  resetWebAuthorizations  Log out of all websites
 read   resolveBusinessChatLink  What a business chat link contains
 full   saveAutoDownloadSettings  Change automatic media download
-full   saveAutoSaveSettings  Change automatic saving of media to the gallery
+own    saveAutoSaveSettings  Change automatic saving of media to the gallery
 full   saveMusic  Add music to your profile or take it off
 full   saveRingtone  Add or remove a notification sound
 login  saveSecureValue  Store a Telegram Passport document
@@ -138,7 +139,7 @@ full   updateColor  Colour of your name and profile
 login  updateConnectedBot  Let a business bot read and answer your private chats
 login  updateDeviceLocked  Tell Telegram this device is locked
 full   updateEmojiStatus  Emoji status next to your name
-full   updateNotifySettings  Mute or unmute a chat, change its sound and previews
+own    updateNotifySettings  Mute or unmute a chat, change its sound and previews
 login  updatePasswordSettings  Change the two-step password
 full   updatePersonalChannel  Channel shown on your profile
 full   updateProfile  Change your first name, last name and bio
@@ -291,11 +292,11 @@ full   togglePeerLinkRequestApproval  Answer a chat that asked to join a communi
 
 [contacts]
 login  acceptContact  Share your phone number with somebody who added you
-full   addContact  Add a person to contacts or rename a contact
+own    addContact  Add a person to contacts or rename a contact
 full   block  Block a user
 blind  blockFromReplies  Block somebody who answered you in comments
 full   deleteByPhones  Delete contacts by phone number
-full   deleteContacts  Delete contacts
+own    deleteContacts  Delete contacts
 full   editCloseFriends  Change the list of close friends
 login  exportContactToken  Temporary link that adds you as a contact
 money  exportNoPaidMessagesToken  Link that lets people write to you without paying stars
@@ -312,14 +313,14 @@ blind  importContactToken  Add a contact by a temporary link
 blind  importContacts  Add contacts by phone number
 money  importNoPaidMessagesToken  Write to somebody without paying stars
 full   resetSaved  Delete the contacts Telegram has synced from the phone
-full   resetTopPeerRating  Remove a chat from the most used ones
+own    resetTopPeerRating  Remove a chat from the most used ones
 read   resolvePhone  Find a user by phone number
 read   resolveUsername  Find a user, group or channel by username
 read   search  Search people, groups and channels by name, contacts and all of Telegram
 full   setBlocked  Replace the whole list of blocked users
 full   toggleTopPeers  Turn the most used chats on or off
 full   unblock  Unblock a user
-full   updateContactNote  Private note about a contact
+own    updateContactNote  Private note about a contact
 
 [ephemeral]
 full   deleteAllWelcomeMessages  Delete all welcome messages of a chat
@@ -332,14 +333,14 @@ full   reportMessage  Report a message only you see
 blind  sendMessage  Send a message only one person sees
 
 [folders]
-full   editPeerFolders  Move chats to the archive or back
+own    editPeerFolders  Move chats to the archive or back
 
 [fragment]
 read   getCollectibleInfo  When a collectible username or number was bought and for how much
 
 [help]
 login  acceptTermsOfService  Accept Telegram's terms of service
-full   dismissSuggestion  Dismiss a hint of the Telegram app
+own    dismissSuggestion  Dismiss a hint of the Telegram app
 apps   editUserInfo  Notes of Telegram support about a user
 read   getAppConfig  Limits and switches of the Telegram apps
 read   getAppUpdate  Whether a Telegram app has an update
@@ -360,7 +361,7 @@ read   getSupportName  Name of Telegram support
 read   getTermsOfServiceUpdate  New terms of service
 read   getTimezonesList  Time zones
 apps   getUserInfo  Notes of Telegram support about a user
-full   hidePromoData  Hide the channel promoted by the proxy
+own    hidePromoData  Hide the channel promoted by the proxy
 apps   saveAppLog  Send statistics of an app
 bots   setBotUpdatesStatus  Pending updates of a bot
 
@@ -529,11 +530,11 @@ blind  getWebPagePreview  Preview of a link; Telegram opens the address
 read   getWidgetPublicData  Public data of a widget
 full   hideAllChatJoinRequests  Accept or decline all join requests
 full   hideChatJoinRequest  Accept or decline a join request
-full   hidePeerSettingsBar  Hide the bar with report and add buttons
+own    hidePeerSettingsBar  Hide the bar with report and add buttons
 blind  importChatInvite  Join a group or channel by an invite link
 full   initHistoryImport  Start importing a chat from another app
 full   installStickerSet  Install a sticker set
-full   markDialogUnread  Mark a chat as unread
+own    markDialogUnread  Mark a chat as unread
 full   migrateChat  Turn a basic group into a supergroup
 login  prolongWebView  Keep a mini app open
 send   rateTranscribedAudio  Rate Telegram's speech recognition
@@ -548,9 +549,9 @@ send   readReactions  Mark reactions as seen
 send   readSavedHistory  Mark direct messages of a channel as read
 apps   receivedMessages  Confirm receipt of messages
 secret receivedQueue  Confirm receipt of secret messages
-full   reorderPinnedDialogs  Change the order of pinned chats
+own    reorderPinnedDialogs  Change the order of pinned chats
 full   reorderPinnedForumTopics  Change the order of pinned topics
-full   reorderPinnedSavedDialogs  Change the order of pinned tabs of Saved Messages
+own    reorderPinnedSavedDialogs  Change the order of pinned tabs of Saved Messages
 full   reorderQuickReplies  Change the order of quick replies
 full   reorderStickerSets  Change the order of sticker sets
 full   report  Report messages to Telegram
@@ -618,11 +619,11 @@ full   startHistoryImport  Finish importing a chat from another app
 tool   summarizeText  Short summary of a long message by Telegram's AI: use summarize
 full   toggleBotInAttachMenu  Add a bot to the attachment menu or remove it
 full   toggleDialogFilterTags  Show folder names on chats
-full   toggleDialogPin  Pin a chat at the top of the chat list or unpin it
+own    toggleDialogPin  Pin a chat at the top of the chat list or unpin it
 full   toggleNoForwards  Forbid or allow forwarding and saving from a chat
 money  togglePaidReactionPrivacy  In whose name a paid reaction shows
-full   togglePeerTranslations  Turn the translation bar of a chat on or off
-full   toggleSavedDialogPin  Pin a tab of Saved Messages
+own    togglePeerTranslations  Turn the translation bar of a chat on or off
+own    toggleSavedDialogPin  Pin a tab of Saved Messages
 full   toggleStickerSets  Archive, restore or remove several sticker sets
 money  toggleSuggestedPostApproval  Accept or decline a suggested paid post
 send   toggleTodoCompleted  Tick tasks of a checklist
@@ -632,7 +633,7 @@ tool   translateRichMessage  Translate a formatted message with Telegram: use tr
 tool   translateText  Translate a text or messages with Telegram: use translate
 full   uninstallStickerSet  Remove a sticker set
 full   unpinAllMessages  Unpin all messages of a chat or topic
-full   updateDialogFilter  Create, change or delete a chat folder
+own    updateDialogFilter  Create, change or delete a chat folder
 full   updateDialogFiltersOrder  Change the order of chat folders
 full   updatePinnedForumTopic  Pin or unpin a topic of a forum
 full   updatePinnedMessage  Pin or unpin a message
@@ -834,7 +835,7 @@ send   sendReaction  React to a story
 blind  sendStory  Post a story
 blind  startLive  Start a live story
 full   toggleAllStoriesHidden  Hide the stories of everybody you follow
-full   togglePeerStoriesHidden  Hide the stories of a person
+own    togglePeerStoriesHidden  Hide the stories of a person
 full   togglePinned  Keep stories on the profile or take them off
 full   togglePinnedToTop  Pin stories at the top of the profile
 full   updateAlbum  Change an album of stories

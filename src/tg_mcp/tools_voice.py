@@ -79,14 +79,19 @@ def register(kit: Kit) -> None:
         shown, marks = card.show(outcome, datetime.now().astimezone())
         try:
             plain = {"formatting_entities": marks, "parse_mode": None, "link_preview": False}
-            await client.edit_message(tg.me, message_id, shown, **plain)
+            about = {"question_id": message_id, "card": outcome}
+            with audit.attempt("send_after_yes", chat_id=kit.me_id, **about) as attempt:
+                await client.edit_message(tg.me, message_id, shown, **plain)
+                attempt.done()
         except (OSError, errors.RPCError) as exc:
             approve.log.warning("the question was not updated: %s", type(exc).__name__)
 
     async def recall(scheduled_id: int | None) -> None:
         if scheduled_id is not None:
             try:
-                await client(functions.messages.DeleteScheduledMessagesRequest(peer=tg.me, id=[scheduled_id]))
+                with audit.attempt("send_after_yes", chat_id=kit.me_id, recalled_reminder=scheduled_id) as attempt:
+                    await kit.change(functions.messages.DeleteScheduledMessagesRequest(peer=tg.me, id=[scheduled_id]))
+                    attempt.done()
             except (OSError, errors.RPCError) as exc:
                 approve.log.warning("the reminder was not recalled: %s", type(exc).__name__)
 
@@ -100,7 +105,7 @@ def register(kit: Kit) -> None:
     ) -> CallToolResult:
         """Ask the owner first, on their phone: puts the recipient and the exact text into Saved
         Messages as a reminder and sends the message only when the owner answers it with «да» / yes.
-        «Нет» / no, silence or any other answer sends nothing; another answer comes back as
+        «Нет» / no, silence or any other answer, "ok" too, sends nothing; another answer comes back as
         ``comment``: change the text accordingly and ask again. One question at a time."""
         text = approve.as_sent(text)
         check_text(text, approve.MAX_SHOWN)
@@ -115,7 +120,7 @@ def register(kit: Kit) -> None:
         quote = None
         if reply_to is not None:
             quote = (await kit.message_of(chat, reply_to))[1].message or "…"
-        until = now().astimezone() + REMINDER_LEAD + timedelta(seconds=timeout)
+        until = approve.whole_minute(now().astimezone() + REMINDER_LEAD + timedelta(seconds=timeout))
         card = approve.Card(f"{secrets.randbelow(9000) + 1000}", entity, text, until, quote)
 
         queue = tg.subscribe(kit.me_id)
@@ -145,7 +150,11 @@ def register(kit: Kit) -> None:
         """Put the question into Saved Messages and wait for what the owner says to it."""
 
         async def latest(after: int = 0) -> list[Any]:
-            return list(await client.get_messages(tg.me, limit=30, min_id=after))
+            """The earliest first: of two answers the first one counts."""
+            return sorted(await client.get_messages(tg.me, limit=100, min_id=after), key=lambda m: m.id)
+
+        def answers(m: Any) -> bool:
+            return approve.is_answer(m, question.id, kit.me_id) and m.date < card.until
 
         shown, marks = card.show()
         scheduled = question = None
@@ -171,10 +180,14 @@ def register(kit: Kit) -> None:
                 answer = await approve.watch(
                     queue,
                     lambda: latest(question.id),
-                    lambda m: approve.is_answer(m, question.id, kit.me_id),
+                    answers,
                     (card.until - now()).total_seconds(),
                 )
                 outcome = approve.verdict(answer.message or "") if answer else "timeout"
+                if outcome == "yes":
+                    # An earlier answer may have come without an update, and this one may be gone again.
+                    answer = next((m for m in await latest(question.id) if answers(m)), None)
+                    outcome = approve.verdict(answer.message or "") if answer else "no"
                 if outcome == "yes":
                     current = await client.get_messages(tg.me, ids=question.id)
                     if current is None or current.message != shown:

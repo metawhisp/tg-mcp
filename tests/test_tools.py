@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -217,7 +219,7 @@ async def test_a_supergroup_message_cannot_be_deleted_only_for_oneself(app_with)
 async def test_a_refused_draft_is_not_reported_as_saved(app_with):
     app, tg, _ = app_with(Access.DRAFT)
     tg.client.answers[functions.messages.SaveDraftRequest] = False
-    with pytest.raises(ToolError, match="did not save"):
+    with pytest.raises(ToolError, match="Telegram answered no"):
         await call(app, "save_draft", chat="@friend", text="hi")
     assert journal(app)[-1]["ok"] is False
 
@@ -306,6 +308,46 @@ async def test_a_chat_named_twice_is_exported_once(app_with):
     await asyncio.gather(*app.export_tasks)
     assert app.exports[job["id"]].chats_total == 1 and app.exports[job["id"]].messages == 1
     assert utils.get_peer_id(tg.by_ref["@friend"]) == OTHER_ID
+
+
+async def exported(app, **args):
+    job = (await call(app, "export_messages", since="2026-01-01", **args))["job"]
+    await asyncio.gather(*app.export_tasks)
+    done = app.exports[job["id"]]
+    assert done.status == "done", done.error
+    return done.path, [json.loads(line) for line in Path(done.path).read_text().splitlines()]
+
+
+async def test_a_whole_chat_can_be_exported_with_who_said_what(app_with):
+    app, tg, _ = app_with()
+
+    async def history(entity, *, from_user=None, offset_date=None):
+        assert from_user is None, "everybody, not one sender"
+        yield make_message("yours", id=2, out=False, sender=OTHER_ID)
+        yield make_message("mine", id=1, out=True, sender=OWNER_ID)
+
+    tg.client.iter_messages = history
+    path, lines = await exported(app, chats=["@friend"], everybody=True)
+    assert [(x["id"], x["out"], x["sender"]["id"], x["text"]) for x in lines] == [
+        (2, False, OTHER_ID, "yours"),
+        (1, True, OWNER_ID, "mine"),
+    ]
+    assert Path(path).name.startswith("messages_") and Path(path).stat().st_mode & 0o777 == 0o600
+    path, lines = await exported(app, chats=["@friend"])
+    assert [x["text"] for x in lines] == ["mine"] and Path(path).name.startswith("my_messages_")
+
+
+async def test_everybody_needs_named_chats_and_never_the_chat_with_the_login_codes(app_with):
+    app, tg, _ = app_with()
+    with pytest.raises(ToolError, match="name the chats"):
+        await call(app, "export_messages", since="2026-01-01", everybody=True)
+
+    async def codes(entity, **kw):
+        yield make_message("Login code: 12345", id=1, out=False, peer=types.PeerUser(777000), sender=777000)
+
+    tg.client.iter_messages = codes
+    _, lines = await exported(app, chats=["@friend"], everybody=True)
+    assert lines == [], "a login code must not reach a file either"
 
 
 # ---------------------------------------------------------------- long waits

@@ -36,6 +36,7 @@ SAME_WORDS = 2.0  # shared words must weigh as much as this many words nobody el
 LINKED = 0.8  # similarity of two posts whose links are all the same
 LEAD = 700  # characters: news is told at the start, and posts of all lengths stay comparable
 MIN_TEXT = 40
+MAX_PAIRS = 1_000_000  # of posts to compare, for each sign; more would take minutes
 COMMON = 0.02  # words in more posts than this share do not make two posts worth comparing
 DIGEST_LINKS = 5  # a post with this many links of its own is a roundup of several stories
 FOOTER_POSTS = 3
@@ -234,7 +235,27 @@ def words_of(text: str, footer: set[str]) -> frozenset[str]:
 # -- one story, many posts -----------------------------------------------------
 
 
-def similarities(posts: list[Post], background: list[Post]) -> tuple[dict[tuple[int, int], float], list[set[str]]]:
+def pairs_of(sides: Iterable[tuple[list[int], list[int]]], notes: list[str]) -> set[tuple[int, int]]:
+    """Posts that have something in common, by twos: for each thing one post from either side, or
+    any two if both sides are the same list. What few posts share says the most and costs the
+    least, so it comes first, and what does not fit into the budget is left out, with a note."""
+    pairs: set[tuple[int, int]] = set()
+    for one, other in sorted(sides, key=lambda side: len(side[0]) * len(side[1])):
+        if len(pairs) + len(one) * len(other) > MAX_PAIRS:
+            note = "too many posts to compare them all: only rarer words, links and reposts were used"
+            if note not in notes:
+                notes.append(note)
+            break
+        if one is other:
+            pairs.update(itertools.combinations(one, 2))
+        else:
+            pairs.update((min(a, b), max(a, b)) for a in one for b in other if a != b)
+    return pairs
+
+
+def similarities(
+    posts: list[Post], background: list[Post], notes: list[str]
+) -> tuple[dict[tuple[int, int], float], list[set[str]]]:
     """How alike the posts are, by index pairs, and the links each of them really means."""
     channel = footers(background)
     nothing: tuple[set[str], set[str]] = (set(), set())
@@ -255,9 +276,8 @@ def similarities(posts: list[Post], background: list[Post]) -> tuple[dict[tuple[
         for word in own:
             if seen[word] <= max(3, COMMON * total):
                 holders[word].append(i)
-    pairs = {pair for who in holders.values() for pair in itertools.combinations(who, 2)}
     out: dict[tuple[int, int], float] = {}
-    for a, b in pairs:
+    for a, b in pairs_of(((who, who) for who in holders.values()), notes):
         common = sum(map(weight, words[a] & words[b]))
         if common >= SAME_WORDS * unique:
             out[a, b] = common / (size[a] * size[b])
@@ -267,22 +287,18 @@ def similarities(posts: list[Post], background: list[Post]) -> tuple[dict[tuple[
     for i, own in enumerate(links):
         for link in own:
             pointing[link].append(i)
-    for who in pointing.values():
-        for a, b in itertools.combinations(who, 2):
-            shared = len(links[a] & links[b]) ** 2 / (len(links[a]) * len(links[b]))
-            out[a, b] = max(out.get((a, b), 0.0), LINKED * shared)
+    for a, b in pairs_of(((who, who) for who in pointing.values()), notes):
+        shared = len(links[a] & links[b]) ** 2 / (len(links[a]) * len(links[b]))
+        out[a, b] = max(out.get((a, b), 0.0), LINKED * shared)
     same: dict[str, list[int]] = defaultdict(list)
     for i, p in enumerate(posts):
         for own in p.same_as:
             same[own].append(i)
-    for own, who in same.items():
-        for a, b in itertools.combinations(who, 2):
-            out[a, b] = 1.0
-        for i in pointing.get(own, []):  # a link to the post itself
-            for j in who:
-                if i != j:
-                    pair = (min(i, j), max(i, j))
-                    out[pair] = max(out.get(pair, 0.0), LINKED / len(links[i]))
+    out |= dict.fromkeys(pairs_of(((who, who) for who in same.values()), notes), 1.0)
+    to_the_post = ((pointing[own], who) for own, who in same.items() if own in pointing)
+    for a, b in pairs_of(to_the_post, notes):
+        shares = [LINKED / len(links[x]) for x, y in ((a, b), (b, a)) if links[x] & posts[y].same_as]
+        out[a, b] = max(out.get((a, b), 0.0), *shares)
     return out, links
 
 
@@ -314,14 +330,15 @@ def join(count: int, alike: dict[tuple[int, int], float]) -> list[list[int]]:
     return list(groups.values())
 
 
-def stories(posts: list[Post], background: list[Post]) -> list[Story]:
+def stories(posts: list[Post], background: list[Post], notes: list[str] | None = None) -> list[Story]:
     """Group posts by story. ``background`` is everything known of these channels, the posts
-    included: it tells common words from rare ones, and footers from content."""
+    included: it tells common words from rare ones, and footers from content. ``notes`` gets a
+    line if there was too much to compare."""
     ordered = sorted(posts, key=lambda p: (p.date, p.chat_id, p.message_id))
     channel = footers(background)
     roundup = [len(p.links - channel.get(p.chat_id, (set(), set()))[1]) >= DIGEST_LINKS for p in ordered]
     single = [p for p, many in zip(ordered, roundup, strict=True) if not many]
-    alike, links = similarities(single, background)
+    alike, links = similarities(single, background, notes if notes is not None else [])
     found = []
     told: dict[int, set[str]] = {}
     for group in join(len(single), alike):

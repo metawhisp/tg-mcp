@@ -119,9 +119,11 @@ def register(kit: Kit) -> None:
                 entities = [
                     d.entity for d in dialogs if getattr(d.entity, "broadcast", False) and d.date and d.date >= since
                 ]
+            entities = list({utils.get_peer_id(e): e for e in entities}.values())  # one may be named twice
             posts, missed = await collect(entities, since)
             fresh = [p for p in posts if p.date >= since]
-            found = await asyncio.to_thread(radar.stories, fresh, posts)
+            notes: list[str] = []
+            found = await asyncio.to_thread(radar.stories, fresh, posts, notes)
             rise = await asyncio.to_thread(radar.rises, posts, now)
         known = {utils.get_peer_id(e): e for e in entities}
 
@@ -191,6 +193,8 @@ def register(kit: Kit) -> None:
             out["adverts_left_out"] = len(paid)
         if missed:
             out["not_read"] = missed
+        if notes:
+            out["note"] = notes[0]
         return reply(out)
 
     # -- people -----------------------------------------------------------------
@@ -248,7 +252,7 @@ def register(kit: Kit) -> None:
         cut = 0
         async with heartbeat(ctx):
             if chats:
-                people = [await someone(ref) for ref in chats]
+                people = list({p.id: p for p in [await someone(ref) for ref in chats]}.values())
             else:
                 people = [
                     d.entity

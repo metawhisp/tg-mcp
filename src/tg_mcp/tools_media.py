@@ -29,6 +29,7 @@ from .kit import (
     check_text,
     fit,
     heartbeat,
+    new_id,
     reply,
     sent,
 )
@@ -165,8 +166,9 @@ def register(kit: Kit) -> None:
             cards = [sticker_card(d, found.set) for d in found.documents]
             return reply({"set": found.set.title, "stickers": [c for c in cards if c][:limit], "total": len(cards)})
         if not query:
-            found = await client(functions.messages.GetAllStickersRequest(hash=0))
-            sets = [{"set": s.short_name, "title": s.title, "stickers": s.count} for s in found.sets]
+            found = await kit.listing(functions.messages.GetAllStickersRequest(hash=0))
+            owned = found.sets if found else []
+            sets = [{"set": s.short_name, "title": s.title, "stickers": s.count} for s in owned]
             return reply({"sets": fit(sets), "total": len(sets)})
         if any(c.isalnum() for c in query):
             request = functions.messages.SearchStickersRequest(
@@ -174,14 +176,15 @@ def register(kit: Kit) -> None:
             )
         else:
             request = functions.messages.GetStickersRequest(emoticon=query.strip(), hash=0)
-        cards = [sticker_card(d) for d in (await client(request)).stickers]
+        found = await kit.listing(request)
+        cards = [sticker_card(d) for d in (found.stickers if found else [])]
         return reply({"stickers": [c for c in cards if c][:limit]})
 
     @add(READ, listed=False)
     async def saved_gifs(limit: Annotated[int, Field(ge=1, le=200)] = 50) -> CallToolResult:
         """The owner's saved GIFs, the latest first. Pass the ``sticker`` value to send_sticker."""
         gifs = []
-        for doc in (await client(functions.messages.GetSavedGifsRequest(hash=0))).gifs[:limit]:
+        for doc in (await own_gifs())[:limit]:
             shape = next((a for a in doc.attributes if isinstance(a, types.DocumentAttributeVideo)), None)
             name = next((a.file_name for a in doc.attributes if isinstance(a, types.DocumentAttributeFilename)), None)
             gifs.append(
@@ -190,10 +193,14 @@ def register(kit: Kit) -> None:
             )
         return reply({"gifs": gifs})
 
+    async def own_gifs() -> list[Any]:
+        found = await kit.listing(functions.messages.GetSavedGifsRequest(hash=0))
+        return list(found.gifs) if found else []
+
     async def sticker_document(ref: str) -> Any:
         kind, _, rest = ref.partition(":")
         if kind == "gif" and rest.isdigit():
-            wanted, documents = int(rest), (await client(functions.messages.GetSavedGifsRequest(hash=0))).gifs
+            wanted, documents = int(rest), await own_gifs()
         else:
             parts = ref.split(":")
             if len(parts) != 3 or not all(p.lstrip("-").isdigit() for p in parts):
@@ -312,9 +319,8 @@ def register(kit: Kit) -> None:
                 period=hours * 3600,
                 pinned=keep_on_profile or None,
             )
-            result = await client(request)
-            ids = [u.id for u in result.updates if isinstance(u, types.UpdateStoryID)]
-            return {"story_id": ids[0] if ids else None, "audience": audience, "hours": hours}
+            story_id = new_id(await kit.change(request), types.UpdateStoryID, request)
+            return {"story_id": story_id, "audience": audience, "hours": hours}
 
         details = {"path": str(file), "caption": caption, "audience": audience, "only_for": [p.user_id for p in people]}
         own = utils.get_peer_id(await kit.tg.resolve(chat)) == kit.me_id
@@ -333,7 +339,7 @@ def register(kit: Kit) -> None:
         """Delete the owner's own stories, or those of a channel they run. Cannot be undone."""
 
         async def action(entity: Any) -> dict[str, Any]:
-            gone = await client(functions.stories.DeleteStoriesRequest(entity, story_ids))
+            gone = await kit.change(functions.stories.DeleteStoriesRequest(entity, story_ids))
             return {"deleted": list(gone)}
 
         return reply(await kit.guarded("delete_story", chat, {"story_ids": story_ids}, action))

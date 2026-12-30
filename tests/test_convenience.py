@@ -7,7 +7,7 @@ import asyncio
 import json
 import shutil
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -71,6 +71,10 @@ def button_message(*buttons, mid=8):
     return message
 
 
+def updates(*found):
+    return types.Updates(list(found), [], [], NOW, 0)
+
+
 def inline(label, kind):
     return types.KeyboardInlineButton(label, kind)
 
@@ -93,16 +97,25 @@ class Client(FakeClient):
             ),
             functions.messages.GetStickerSetRequest: SET,
             functions.messages.GetBotCallbackAnswerRequest: types.messages.BotCallbackAnswer(0, message="done"),
-            functions.stories.SendStoryRequest: SimpleNamespace(updates=[types.UpdateStoryID(id=4, random_id=1)]),
+            functions.stories.SendStoryRequest: lambda r: updates(types.UpdateStoryID(id=4, random_id=r.random_id)),
+            functions.channels.JoinChannelRequest: joined(NEWS),
+            functions.channels.GetParticipantRequest: standing(),
             functions.stories.DeleteStoriesRequest: [4],
-            functions.messages.CreateForumTopicRequest: SimpleNamespace(
-                updates=[types.UpdateMessageID(id=12, random_id=1)]
+            functions.messages.CreateForumTopicRequest: lambda r: updates(
+                types.UpdateMessageID(id=12, random_id=r.random_id)
             ),
             functions.messages.EditExportedChatInviteRequest: SimpleNamespace(new_invite=None),
-            functions.channels.GetFullChannelRequest: SimpleNamespace(
-                full_chat=SimpleNamespace(about="old", participants_count=40, linked_chat_id=None)
+            functions.channels.GetFullChannelRequest: lambda r: SimpleNamespace(
+                full_chat=SimpleNamespace(about="old", participants_count=40, linked_chat_id=None), chats=[r.channel]
             ),
-            functions.messages.GetFullChatRequest: SimpleNamespace(full_chat=SimpleNamespace(about="old"), users=[]),
+            functions.messages.GetFullChatRequest: SimpleNamespace(
+                full_chat=SimpleNamespace(about="old"), chats=[BASIC], users=[]
+            ),
+            functions.users.GetUsersRequest: [FRIEND],
+            functions.messages.DeleteScheduledMessagesRequest: lambda r: updates(
+                types.UpdateDeleteScheduledMessages(types.PeerUser(OTHER_ID), r.id)
+            ),
+            functions.account.SetGlobalPrivacySettingsRequest: lambda r: r.settings,
             functions.account.GetPrivacyRequest: types.account.PrivacyRules(
                 [types.PrivacyValueAllowContacts(), types.PrivacyValueDisallowUsers([OTHER_ID])], [], [FRIEND]
             ),
@@ -144,6 +157,9 @@ class Client(FakeClient):
     async def get_entity(self, ref):
         return FRIEND
 
+    async def get_stats(self, entity):
+        raise errors.ChatAdminRequiredError(None)
+
 
 @pytest.fixture
 def with_tools(tmp_path):
@@ -169,12 +185,13 @@ def with_tools(tmp_path):
 
 async def call(app, tool, **args):
     """Through find_action's way of calling, which is how clients reach the unlisted ones."""
-    named = {t.name for t in await build_server(app).list_tools()}
-    if tool in named:
-        return payload(await build_server(app).call_tool(tool, args))
-    reads = tool in READS
-    runner = "read_action" if reads else "run_action"
-    return payload(await build_server(app).call_tool(runner, {"name": tool, "params": args}))
+    if not hasattr(app, "test_server"):
+        app.test_server = build_server(app)
+    server = app.test_server
+    if tool in {t.name for t in await server.list_tools()}:
+        return payload(await server.call_tool(tool, args))
+    runner = "read_action" if tool in READS else "run_action"
+    return payload(await server.call_tool(runner, {"name": tool, "params": args}))
 
 
 READS = {
@@ -298,7 +315,7 @@ async def test_a_lower_level_does_not_have_it(with_tools, tool):
 
 
 async def test_a_topic_of_a_group_this_server_created_needs_no_send_list(with_tools):
-    app, _ = with_tools(send_to=("me",))
+    app, _ = with_tools(send_to=("me",), groups=True)
     app.store.add_created_group(FORUM_ID, "Forum")
     assert (await call(app, "create_topic", chat=FORUM_ID, title="Plans"))["topic_id"] == 12
 
@@ -605,7 +622,7 @@ async def test_joining_by_invitation(with_tools):
     app, tg = with_tools()
     invite = SimpleNamespace(title="Club", subscription_pricing=None)
     tg.client.answers[functions.messages.CheckChatInviteRequest] = invite
-    tg.client.answers[functions.messages.ImportChatInviteRequest] = SimpleNamespace(chats=[FORUM])
+    tg.client.answers[functions.messages.ImportChatInviteRequest] = joined(FORUM)
     assert (await call(app, "join_chat", chat="https://t.me/+abcdef"))["id"] == FORUM_ID
     invite.subscription_pricing = types.StarsSubscriptionPricing(period=1, amount=5)
     with pytest.raises(ToolError, match="never pays"):
@@ -655,7 +672,7 @@ async def test_members_and_their_roles(with_tools):
 async def test_kicking_is_a_ban_taken_back(with_tools):
     app, tg = with_tools()
     await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="kick")
-    first, second = tg.client.requests
+    first, second = changing(tg.client)
     assert first.banned_rights.view_messages and not second.banned_rights.view_messages
     await call(app, "restrict_member", chat=BASIC_ID, user="@friend", action="kick")
     assert isinstance(tg.client.requests[-1], functions.messages.DeleteChatUserRequest)
@@ -693,10 +710,6 @@ async def test_statistics_measured_from_posts(with_tools):
     posts[3].grouped_id = posts[2].grouped_id = 9  # one album
     tg.client.history = posts
 
-    async def refuse(entity):
-        raise errors.ChatAdminRequiredError(None)
-
-    tg.client.get_stats = refuse
     out = await call(app, "chat_stats", chat="@news")
     assert out["members"] == 40 and out["official"] is None and out["why_no_official"] == "ChatAdminRequired"
     assert out["measured"]["posts"] == 3 and out["measured"]["median_views"] == 200
@@ -811,3 +824,343 @@ async def test_the_journal_keeps_what_members_could_do_before(with_tools, monkey
     monkeypatch.setattr(FORUM, "default_banned_rights", types.ChatBannedRights(until_date=None, send_polls=True))
     await call(app, "edit_chat", chat=FORUM_ID, members_can_write=False)
     assert journal(app)[-1]["was"]["members_could_not"]["send_polls"] is True
+
+
+# -- what a review found --------------------------------------------------------
+
+
+def standing(rights=None):
+    """What Telegram says of a member."""
+    if rights is None:
+        participant = types.ChannelParticipant(OTHER_ID, NOW)
+    else:
+        participant = types.ChannelParticipantBanned(types.PeerUser(OTHER_ID), 1, NOW, rights)
+    return types.channels.ChannelParticipant(participant, [], [FRIEND])
+
+
+@pytest.mark.parametrize("action", ["mute", "unmute", "kick"])
+async def test_only_unban_lets_a_banned_person_back(with_tools, action):
+    """Without a ban flag in the new rights Telegram takes the ban off."""
+    app, tg = with_tools()
+    banned = standing(types.ChatBannedRights(None, view_messages=True))
+    tg.client.answers[functions.channels.GetParticipantRequest] = banned
+    with pytest.raises(ToolError, match="is banned here"):
+        await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action=action)
+    assert changing(tg.client) == []
+    await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="unban")
+    assert not changing(tg.client)[-1].banned_rights.view_messages
+
+
+async def test_unmute_gives_back_writing_and_nothing_else(with_tools):
+    app, tg = with_tools()
+    now = types.ChatBannedRights(None, send_messages=True, send_photos=True, send_polls=True, invite_users=True)
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(now)
+    await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="unmute")
+    rights = changing(tg.client)[-1].banned_rights
+    assert not (rights.send_messages or rights.send_photos or rights.send_polls) and rights.invite_users
+    assert journal(app)[-1]["was"]["send_photos"] is True
+
+
+async def test_mute_closes_every_kind_of_message(with_tools):
+    app, tg = with_tools()
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing()
+    await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="mute")
+    rights = changing(tg.client)[-1].banned_rights
+    assert rights.send_plain and rights.send_photos and rights.send_stickers and rights.send_voices
+    assert not rights.view_messages
+
+
+async def test_who_is_not_a_member_can_still_be_banned(with_tools):
+    app, tg = with_tools()
+
+    def nobody(_):
+        raise errors.UserNotParticipantError(None)
+
+    tg.client.answers[functions.channels.GetParticipantRequest] = nobody
+    await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="ban")
+    assert changing(tg.client)[-1].banned_rights.view_messages
+    with pytest.raises(ToolError, match="is not in this chat"):
+        await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="kick")
+
+
+async def test_created_groups_open_up_only_with_the_groups_setting(with_tools):
+    app, tg = with_tools(send_to=())
+    app.store.add_created_group(FORUM_ID, "Forum")
+    for name, args in (
+        ("pin_message", {"message_id": 5}),
+        ("restrict_member", {"user": "@friend", "action": "ban"}),
+        ("edit_chat", {"title": "x"}),
+    ):
+        with pytest.raises(ToolError, match=r"not in access\.send_to"):
+            await call(app, name, chat=FORUM_ID, **args)
+    assert changing(tg.client) == []
+
+
+def slowly(answer):
+    """An answer that lets other calls run first, as the network does."""
+
+    async def wait(request):
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return answer(request)
+
+    return wait
+
+
+class Remembers:
+    """The folders and switches of an account, changed by requests."""
+
+    def __init__(self, client):
+        self.folders: dict[int, types.DialogFilter] = {}
+        self.switches: set[str] = set()
+        client.answers |= {
+            functions.messages.GetDialogFiltersRequest: slowly(
+                lambda _: types.messages.DialogFilters([types.DialogFilterDefault(), *self.folders.values()])
+            ),
+            functions.messages.UpdateDialogFilterRequest: slowly(self.keep_folder),
+            functions.account.GetGlobalPrivacySettingsRequest: slowly(lambda _: self.settings()),
+            functions.account.SetGlobalPrivacySettingsRequest: slowly(self.keep_switches),
+        }
+
+    def keep_folder(self, request):
+        self.folders[request.id] = request.filter
+        return True
+
+    def settings(self):
+        return types.GlobalPrivacySettings(**dict.fromkeys(self.switches, True))
+
+    def keep_switches(self, request):
+        self.switches = {k for k, on in vars(request.settings).items() if on is True}
+        return self.settings()
+
+
+async def test_two_changes_at_once_do_not_undo_each_other(with_tools):
+    app, tg = with_tools()
+    account = Remembers(tg.client)
+    await asyncio.gather(
+        call(app, "set_privacy", hide_read_time=True), call(app, "set_privacy", keep_archived_folders=True)
+    )
+    assert account.switches == {"hide_read_marks", "keep_archived_folders"}
+    made = await asyncio.gather(
+        call(app, "save_folder", name="Work", add_chats=["@news"]),
+        call(app, "save_folder", name="News", add_chats=["@news"]),
+    )
+    assert {f["folder_id"] for f in made} == {2, 3} and len(account.folders) == 2
+
+
+async def test_switches_are_reported_as_telegram_set_them(with_tools):
+    app, tg = with_tools()
+    tg.client.answers[functions.account.SetGlobalPrivacySettingsRequest] = types.GlobalPrivacySettings()
+    assert (await call(app, "set_privacy", hide_read_time=True))["switches"] == {"hide_read_time": False}
+
+
+async def test_new_rules_for_members_start_from_the_ones_in_force(with_tools):
+    app, tg = with_tools()
+    old = FORUM.default_banned_rights
+    fresh = types.Channel(
+        id=78,
+        title="Forum",
+        photo=None,
+        date=None,
+        megagroup=True,
+        default_banned_rights=types.ChatBannedRights(None, pin_messages=True, send_polls=True),
+    )
+    tg.client.answers[functions.channels.GetFullChannelRequest] = SimpleNamespace(
+        full_chat=SimpleNamespace(about=""), chats=[fresh]
+    )
+    await call(app, "edit_chat", chat=FORUM_ID, members_can_write=False)
+    rights = changing(tg.client)[-1].banned_rights
+    assert rights.pin_messages and rights.send_plain and rights.send_photos
+    assert FORUM.default_banned_rights is old and not fresh.default_banned_rights.send_plain, "the known ones are kept"
+    await call(app, "edit_chat", chat=FORUM_ID, title="New", members_can_write=True)
+    assert [type(r).__name__ for r in changing(tg.client)[1:]] == ["EditTitleRequest"], "they already can"
+
+
+async def test_a_message_that_went_out_meanwhile_is_not_called_cancelled(with_tools):
+    app, tg = with_tools()
+    peer = types.PeerUser(OTHER_ID)
+    waiting = [make_message("later", id=n, peer=peer, date=NOW) for n in (3, 4, 5)]
+    tg.client.answers[functions.messages.GetScheduledHistoryRequest] = types.messages.Messages(waiting, [], [], [])
+    updates = [
+        types.UpdateDeleteScheduledMessages(peer, [3], [234]),
+        types.UpdateDeleteScheduledMessages(peer, [4]),
+    ]
+    answer = types.Updates(updates, [], [], NOW, 0)
+    tg.client.answers[functions.messages.DeleteScheduledMessagesRequest] = answer
+    out = await call(app, "cancel_scheduled", chat="@friend", scheduled_message_ids=[3, 4, 5])
+    assert (out["cancelled"], out["already_sent"], out["unknown"]) == ([4], [3], [5])
+
+
+async def test_a_message_without_a_date_among_the_scheduled(with_tools):
+    app, tg = with_tools()
+    mixed = [types.MessageEmpty(9, None), make_message("later", id=3, peer=types.PeerUser(OTHER_ID), date=NOW)]
+    tg.client.answers[functions.messages.GetScheduledHistoryRequest] = types.messages.Messages(mixed, [], [], [])
+    out = await call(app, "list_scheduled", chat="@friend")
+    assert [m["scheduled_message_id"] for m in out["scheduled"]] == [3]
+
+
+def joined(chat):
+    return types.messages.ChatInviteJoinResultOk(types.Updates([], [], [chat], NOW, 0))
+
+
+async def test_joining_says_what_happened(with_tools):
+    app, tg = with_tools()
+    tg.client.answers[functions.channels.JoinChannelRequest] = joined(NEWS)
+    assert (await call(app, "join_chat", chat="@news"))["joined"] is True
+    check = types.messages.ChatInviteJoinResultWebView(7, 1, [make_user(7, username="guard_bot", bot=True)])
+    tg.client.answers[functions.channels.JoinChannelRequest] = check
+    tg.client.answers[functions.messages.CheckChatInviteRequest] = SimpleNamespace(title="Club")
+    tg.client.answers[functions.messages.ImportChatInviteRequest] = check
+    for chat in ("@news", "https://t.me/+abcdef"):
+        out = await call(app, "join_chat", chat=chat)
+        assert out["joined"] is False and "@guard_bot" in out["note"]
+
+
+@pytest.mark.parametrize(
+    ("request_type", "name", "args"),
+    [
+        (functions.messages.ToggleDialogPinRequest, "set_chat_state", {"chat": "@friend", "pinned": True}),
+        (functions.messages.UpdateDialogFilterRequest, "delete_folder", {"folder_id": 2}),
+        (functions.contacts.BlockRequest, "block_user", {"user": "@friend"}),
+        (functions.messages.EditChatAboutRequest, "edit_chat", {"chat": FORUM_ID, "about": "x"}),
+        (functions.messages.ReadDiscussionRequest, "mark_read", {"chat": FORUM_ID, "topic_id": 4, "up_to": 9}),
+    ],
+)
+async def test_no_from_telegram_is_not_a_success(with_tools, request_type, name, args):
+    app, tg = with_tools()
+    tg.client.answers[request_type] = False
+    with pytest.raises(ToolError, match="Telegram answered no"):
+        await call(app, name, **args)
+    assert journal(app)[-1]["ok"] is False
+
+
+async def test_what_was_done_before_a_failure_is_named(with_tools):
+    app, tg = with_tools()
+    tg.client.answers[functions.messages.EditChatAboutRequest] = False
+    with pytest.raises(ToolError, match="already changed: title"):
+        await call(app, "edit_chat", chat=FORUM_ID, title="New", about="x")
+    assert "already changed: title" in journal(app)[-1]["error"]
+
+    def refuse(_):
+        raise errors.PhotoCropSizeSmallError(None)
+
+    tg.client.answers[functions.photos.UploadProfilePhotoRequest] = refuse
+    with pytest.raises(ToolError, match="already changed: name and bio"):
+        await call(app, "edit_profile", bio="x", photo=str(app.cfg.download_dir / "a.jpg"))
+
+
+async def test_short_answers_of_telegram_are_understood(with_tools):
+    app, tg = with_tools()
+
+    def story(request):
+        return types.UpdateShort(types.UpdateStoryID(id=41, random_id=request.random_id), NOW)
+
+    def topic(request):
+        return types.UpdateShort(types.UpdateMessageID(id=42, random_id=request.random_id), NOW)
+
+    tg.client.answers[functions.stories.SendStoryRequest] = story
+    tg.client.answers[functions.messages.CreateForumTopicRequest] = topic
+    picture = str(app.cfg.download_dir / "a.jpg")
+    assert (await call(app, "post_story", path=picture, audience="contacts"))["story_id"] == 41
+    assert (await call(app, "create_topic", chat=FORUM_ID, title="Tea"))["topic_id"] == 42
+
+
+async def test_an_empty_list_that_has_not_changed_is_empty(with_tools):
+    """The hash of an empty list is 0, the same that asks for the whole list."""
+    app, tg = with_tools()
+    tg.client.answers |= {
+        functions.contacts.GetContactsRequest: types.contacts.ContactsNotModified(),
+        functions.messages.GetSavedGifsRequest: types.messages.SavedGifsNotModified(),
+        functions.messages.GetAllStickersRequest: types.messages.AllStickersNotModified(),
+        functions.messages.GetStickersRequest: types.messages.StickersNotModified(),
+        functions.messages.GetScheduledHistoryRequest: types.messages.MessagesNotModified(0),
+    }
+    assert (await call(app, "list_contacts"))["contacts"] == []
+    assert (await call(app, "saved_gifs"))["gifs"] == []
+    assert (await call(app, "find_stickers"))["sets"] == []
+    assert (await call(app, "find_stickers", query="🔥"))["stickers"] == []
+    assert (await call(app, "list_scheduled", chat="@friend"))["scheduled"] == []
+
+
+async def test_hidden_members_are_not_an_empty_group(with_tools):
+    app, tg = with_tools()
+    full = SimpleNamespace(full_chat=SimpleNamespace(participants=types.ChatParticipantsForbidden(55)), users=[])
+    tg.client.answers[functions.messages.GetFullChatRequest] = full
+    with pytest.raises(ToolError, match="does not show"):
+        await call(app, "list_members", chat=BASIC_ID)
+
+
+def channel_post(mid, *, day=0.0, views=100, album=None):
+    m = make_message(f"p{mid}", id=mid, peer=types.PeerChannel(77), sender=None, post=True)
+    m.date = NOW - timedelta(days=day)
+    m.views, m.grouped_id = views, album
+    return m
+
+
+async def test_statistics_count_a_hundred_posts_whatever_the_albums(with_tools):
+    app, tg = with_tools()
+    album = [channel_post(500 - n, album=1) for n in range(10)]
+    tg.client.history = [*album, *(channel_post(400 - n, day=n + 1) for n in range(150))]
+    out = await call(app, "chat_stats", chat="@news")
+    assert out["measured"]["posts"] == 100
+    assert out["measured"]["posts_per_day"] == 1.0, "99 days between the first and the last"
+
+
+async def test_a_post_nobody_has_seen_counts_too(with_tools):
+    app, tg = with_tools()
+    tg.client.history = [channel_post(2, views=100), channel_post(1, day=1, views=0)]
+    measured = (await call(app, "chat_stats", chat="@news"))["measured"]
+    assert (measured["median_views"], measured["posts_per_day"]) == (50, 1.0)
+
+
+async def test_folders_ask_only_for_the_chats_they_name(with_tools, monkeypatch):
+    """The whole chat list of a big account takes half a minute."""
+    app, tg = with_tools()
+    monkeypatch.setattr(tg, "dialogs", None)
+    folder = types.DialogFilter(
+        2,
+        text("Work"),
+        [types.InputPeerSelf()],
+        [utils.get_input_peer(e) for e in (FRIEND, NEWS, BASIC)],
+        [types.InputPeerChannel(4040, 1)],
+    )
+    tg.client.answers |= {
+        functions.messages.GetDialogFiltersRequest: types.messages.DialogFilters([folder]),
+        functions.users.GetUsersRequest: [FRIEND],
+        functions.channels.GetChannelsRequest: types.messages.Chats([NEWS]),
+        functions.messages.GetChatsRequest: types.messages.Chats([BASIC]),
+    }
+    (work,) = (await call(app, "list_folders"))["folders"]
+    assert [c["title"] for c in work["chats"]] == ["Saved Messages", "u2000", "News", "Old group"]
+    assert work["excluded_chats"] == [{"id": utils.get_peer_id(types.PeerChannel(4040)), "title": None}]
+
+
+async def test_the_journal_keeps_the_whole_poll(with_tools):
+    app, _ = with_tools()
+    quiz = {"question": "2+2?", "options": ["4", "5"], "correct": 1, "explanation": "count", "close_after": 60}
+    await call(app, "send_poll", chat="@friend", **quiz)
+    line = next(x for x in reversed(journal_all(app)) if x["ok"] is None)
+    assert {k: line[k] for k in quiz} == quiz and line["anonymous"] is True and line["multiple"] is False
+
+
+def journal_all(app):
+    return [json.loads(line) for line in app.cfg.audit_path.read_text().splitlines()]
+
+
+async def test_a_tool_that_is_switched_off_leaves_a_line_when_called(with_tools):
+    app, _ = with_tools(level=Access.SEND)
+    with pytest.raises(ToolError, match="full"):
+        await call(app, "edit_profile", bio="x")
+    assert (journal(app)[-1]["tool"], journal(app)[-1]["ok"]) == ("edit_profile", False)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+async def test_the_waveform_is_read_piece_by_piece_and_a_long_recording_refused(tmp_path, monkeypatch):
+    sound = tmp_path / "s.wav"
+    make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=6", str(sound)]
+    subprocess.run(make, check=True)  # noqa: ASYNC221
+    seconds, wave = video.to_voice(sound, tmp_path / "v.ogg")
+    assert seconds == 6 and len(wave) == 100 and max(wave) == 31
+    monkeypatch.setattr(video, "MAX_VOICE_S", 3)
+    with pytest.raises(video.MediaError, match="longer than"):
+        video.to_voice(sound, tmp_path / "v.ogg")

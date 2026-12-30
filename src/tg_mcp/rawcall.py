@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from telethon import errors, utils
+from telethon import errors, functions, utils
 from telethon.tl import types
 from telethon.tl.tlobject import TLObject, TLRequest
 
@@ -23,6 +23,7 @@ from .catalog import (
     CLOSED_TYPES,
     GROUP_CALLS,
     SHORTHANDS,
+    UNSEEN,
     FieldSpec,
     Method,
     constructors,
@@ -30,10 +31,17 @@ from .catalog import (
 )
 from .config import Access
 from .guard import Denied, inside, not_secret
-from .kit import MAX_ANSWER, Kit, parse_when
+from .kit import MAX_ANSWER, Kit, agreed, parse_when
 from .serialize import HIDDEN, SERVICE_ACCOUNTS, has_login_codes, iso
 
 _REQUIRED = object()
+# Calls that change or delete messages by their ids, and the field with the chat, if there is one.
+CHANGES_TEXT = {
+    "messages.editMessage": "peer",
+    "messages.deleteMessages": None,
+    "messages.deleteScheduledMessages": "peer",
+    "channels.deleteMessages": "channel",
+}
 # What a reading method means when these are left out: from the start, no filter.
 _READ_DEFAULTS: dict[tuple[str, str], Any] = {
     **{(name, "int"): 0 for name in ("offset", "offset_id", "offset_rate", "offset_topic", "add_offset")},
@@ -182,7 +190,7 @@ class Builder:
 
     async def _group_call(self, value: Any, path: str) -> Any:
         entity = await self._entity(value, path)
-        call = (await self.kit.full_chat(entity)).call
+        call = (await self.kit.full_chat(entity)).full_chat.call
         if call is None:
             raise ValueError(f"{path}: this chat has no video chat now")
         return types.InputGroupCall(id=call.id, access_hash=call.access_hash)
@@ -307,21 +315,38 @@ async def run(kit: Kit, method: Method, params: dict[str, Any]) -> dict[str, Any
         _check_open(kit, method)
         builder = Builder(kit, reading=False)
         request = await builder.request(method, params)
-        for chat_id, entity in builder.chats.items():
-            await kit.check_target(method.name, entity, {"params": params, "chats": list(builder.chats)})
-            log_id = chat_id if len(builder.chats) == 1 else None
+        chats = list(builder.chats)
+        if method.rule not in UNSEEN:
+            for entity in builder.chats.values():
+                await kit.check_target(method.name, entity, {"params": params, "chats": chats})
+        was = await texts_before(kit, method, request)
     except Exception as exc:
         if not getattr(exc, "journaled", False):
             audit.refused(method.name, exc, params=params)
         raise
-    chats = list(builder.chats)
-    fields = {"params": params, "chats": chats, "chat_id": log_id if chats else None}
+    fields = {"params": params, "chats": chats, "chat_id": chats[0] if len(chats) == 1 else None}
+    if was:
+        fields["was"] = was
     # Where a "blind" method writes is not known, so it may be Saved Messages too.
     with kit.attempt(method.name, {*chats, kit.me_id} if method.rule == "blind" else chats, **fields) as attempt:
         await builder.upload()
-        result = await _invoke(kit, request)
+        result = agreed(await _invoke(kit, request))
         attempt.done(result=type(result).__name__)
     return answer(method, result, kit.me_id)
+
+
+async def texts_before(kit: Kit, method: Method, request: TLRequest) -> list[dict[str, Any]]:
+    """The texts a call is about to change or delete, for the journal."""
+    if method.name not in CHANGES_TEXT:
+        return []
+    chat = getattr(request, CHANGES_TEXT[method.name] or "", None)
+    ids = request.id if isinstance(request.id, list) else [request.id]
+    if method.name == "messages.deleteScheduledMessages" or getattr(request, "schedule_date", None):
+        found = (await kit.client(functions.messages.GetScheduledMessagesRequest(chat, ids))).messages
+    else:
+        found = await kit.client.get_messages(chat, ids=ids)
+    kept = [m for m in found if m is not None and getattr(m, "message", None) and not has_login_codes(m)]
+    return [{"message_id": m.id, "text": m.message} for m in kept]
 
 
 def _check_open(kit: Kit, method: Method) -> None:

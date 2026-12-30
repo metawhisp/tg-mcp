@@ -116,6 +116,14 @@ def claim_home(cfg: Config, store: Store, me: types.User) -> None:
         )
 
 
+async def messages_since(client: TelegramClient, entity: Any, since: datetime | None, **kwargs: Any) -> AsyncIterator:
+    """Messages of a chat, newest first, back to ``since``; the rest as for ``iter_messages``."""
+    async for message in client.iter_messages(entity, **kwargs):
+        if since is not None and message.date < since:
+            return
+        yield message
+
+
 async def messages_by_owner(
     client: TelegramClient, entity: Any, me_id: int, *, since: datetime | None = None, **kwargs: Any
 ) -> AsyncIterator[Any]:
@@ -126,9 +134,7 @@ async def messages_by_owner(
     first page without a match, so there everything is read and sorted out here.
     """
     private = isinstance(entity, types.User)
-    async for message in client.iter_messages(entity, from_user=None if private else "me", **kwargs):
-        if since is not None and message.date < since:
-            return
+    async for message in messages_since(client, entity, since, from_user=None if private else "me", **kwargs):
         if not private or message.sender_id == me_id:
             yield message
 

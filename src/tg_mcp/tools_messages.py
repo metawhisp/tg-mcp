@@ -13,7 +13,22 @@ from telethon.tl import types
 
 from .config import Access
 from .guard import Denied
-from .kit import DESTRUCTIVE, READ, WRITE, Chat, Kit, MessageId, TopicId, check_text, fit, is_forum, reply, sent
+from .kit import (
+    DESTRUCTIVE,
+    READ,
+    WRITE,
+    Chat,
+    Kit,
+    MessageId,
+    TopicId,
+    agreed,
+    check_text,
+    fit,
+    is_forum,
+    reply,
+    sent,
+    updates_in,
+)
 from .serialize import (
     button_brief,
     buttons_of,
@@ -83,7 +98,7 @@ def register(kit: Kit) -> None:
                 silent=silent or None,
                 top_msg_id=topic_id if topic_id != 1 else None,
             )
-            new = client._get_response_message(request, await client(request), entity) or []
+            new = client._get_response_message(request, await kit.change(request), entity) or []
             return {"message_ids": [m.id if m else None for m in new], "from_chat_id": utils.get_peer_id(source)}
 
         details = {"from_chat_id": utils.get_peer_id(source), "message_ids": ids, "hide_author": hide_author}
@@ -106,9 +121,9 @@ def register(kit: Kit) -> None:
                 if last is None:
                     newest = await client.get_messages(entity, limit=1, reply_to=topic_id)
                     last = newest[0].id if newest else topic_id
-                await client(functions.messages.ReadDiscussionRequest(entity, topic_id, last))
+                await kit.change(functions.messages.ReadDiscussionRequest(entity, topic_id, last))
             else:
-                await client.send_read_acknowledge(entity, max_id=up_to or 0, clear_mentions=up_to is None)
+                agreed(await client.send_read_acknowledge(entity, max_id=up_to or 0, clear_mentions=up_to is None))
             return {"read": True}
 
         def broadcast(entity: Any) -> bool:
@@ -130,7 +145,7 @@ def register(kit: Kit) -> None:
             request = functions.messages.UpdatePinnedMessageRequest(
                 entity, message_id, silent=not notify, unpin=not pinned
             )
-            await client(request)
+            await kit.change(request)
             return {"message_id": message_id, "pinned": pinned}
 
         details = {"message_id": message_id, "pinned": pinned, "notify": notify}
@@ -262,7 +277,9 @@ def register(kit: Kit) -> None:
         async def action(entity: Any) -> dict[str, Any]:
             return await kit.send_media(entity, media, reply_to, topic_id, silent)
 
-        details = {"question": question, "options": options, "reply_to": reply_to, "topic_id": topic_id}
+        details = {"question": question, "options": options, "multiple": multiple, "anonymous": anonymous}
+        details |= {"correct": correct, "explanation": explanation, "close_after": close_after}
+        details |= {"reply_to": reply_to, "topic_id": topic_id}
         return reply(await kit.guarded("send_poll", chat, details, action))
 
     @add(DESTRUCTIVE, Access.SEND, listed=False)
@@ -288,7 +305,7 @@ def register(kit: Kit) -> None:
             return {"votes": [answers[n - 1].text.text for n in options]}
 
         async def action(entity: Any) -> dict[str, Any]:
-            await client(functions.messages.SendVoteRequest(entity, message_id, chosen))
+            await kit.change(functions.messages.SendVoteRequest(entity, message_id, chosen))
             return {"message_id": message_id, "options": options}
 
         return reply(await kit.guarded("vote", chat, {"message_id": message_id}, action, before=before))
@@ -310,8 +327,8 @@ def register(kit: Kit) -> None:
         return reply({"drafts": shown, "total": len(drafts)})
 
     async def scheduled_in(entity: Any) -> list[Any]:
-        found = await client(functions.messages.GetScheduledHistoryRequest(entity, hash=0))
-        return list(found.messages)
+        found = await kit.listing(functions.messages.GetScheduledHistoryRequest(entity, hash=0))
+        return [m for m in found.messages if not isinstance(m, types.MessageEmpty)] if found else []
 
     @add(READ, listed=False)
     async def list_scheduled(chat: Chat) -> CallToolResult:
@@ -326,7 +343,7 @@ def register(kit: Kit) -> None:
     @add(DESTRUCTIVE, Access.SEND, listed=False)
     async def cancel_scheduled(chat: Chat, scheduled_message_ids: MessageIds) -> CallToolResult:
         """Take back messages that have not been sent yet. Ids as in list_scheduled. Their texts
-        stay in this server's journal."""
+        stay in this server's journal. ``already_sent`` went out before they could be taken back."""
 
         async def before(entity: Any) -> dict[str, Any]:
             waiting = {m.id: m for m in await scheduled_in(entity)}
@@ -340,8 +357,17 @@ def register(kit: Kit) -> None:
             return {"texts": [getattr(waiting[i], "message", None) for i in scheduled_message_ids]}
 
         async def action(entity: Any) -> dict[str, Any]:
-            await client(functions.messages.DeleteScheduledMessagesRequest(entity, scheduled_message_ids))
-            return {"cancelled": scheduled_message_ids}
+            answer = await kit.change(functions.messages.DeleteScheduledMessagesRequest(entity, scheduled_message_ids))
+            gone, went = set(), set()
+            for update in updates_in(answer):
+                if isinstance(update, types.UpdateDeleteScheduledMessages):
+                    (went if update.sent_messages else gone).update(update.messages)
+            out = {"cancelled": [i for i in scheduled_message_ids if i in gone]}
+            if already := [i for i in scheduled_message_ids if i in went]:
+                out["already_sent"] = already
+            if unknown := [i for i in scheduled_message_ids if i not in gone | went]:
+                out |= {"unknown": unknown, "note": "Telegram did not confirm some of them; see list_scheduled"}
+            return out
 
         details = {"scheduled_message_ids": scheduled_message_ids}
         return reply(await kit.guarded("cancel_scheduled", chat, details, action, before=before))

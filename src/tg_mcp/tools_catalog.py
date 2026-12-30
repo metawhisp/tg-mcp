@@ -122,7 +122,10 @@ def register(kit: Kit) -> None:
             m = catalog.method(name)
             return reply(await (rawcall.read if reading else rawcall.run)(kit, m, params))
         if named.tool is None:
-            raise Denied(f"{name} {named_card(named)['why']}")
+            denied = Denied(f"{name} {named_card(named)['why']}")
+            if not named.annotations.read_only_hint:  # its own wrapper, which would note this, is off too
+                kit.app.audit.refused(name, denied, params=params)
+            raise denied
         if reading and not named.annotations.read_only_hint:
             raise ValueError(f"{name} changes something; call it with run_action")
         try:

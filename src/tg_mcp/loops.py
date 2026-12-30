@@ -154,21 +154,33 @@ def loops_of(messages: Sequence[Any]) -> list[Loop]:
 # -- how the two of them talk ----------------------------------------------------
 
 
+def openings(messages: Sequence[Any]) -> list[bool]:
+    """For each message, whether it starts a new conversation: it comes after a long pause and
+    answers nothing, neither a question or request of the other side nor a message it quotes."""
+    out: list[bool] = []
+    run: list[Any] = []  # what one side has said without a word from the other
+    for m in messages:
+        late = bool(run) and m.date - run[-1].date > NEW_TALK
+        turn = bool(run) and bool(m.out) != bool(run[-1].out)
+        quoted = getattr(getattr(m, "reply_to", None), "reply_to_msg_id", None)
+        answers = turn and any(ask_of(said) or said.id == quoted for said in run)
+        out.append(late and not answers)
+        run = [m] if turn or out[-1] else [*run, m]
+    return out
+
+
 def reply_minutes(messages: Sequence[Any]) -> dict[str, float | None]:
     """How long each side usually takes to answer, from the first message left without an answer.
-    A message after a long pause starts a new conversation; it is not a slow answer."""
+    What starts a new conversation is not a slow answer."""
     waits: dict[bool, list[float]] = {True: [], False: []}
     since: datetime | None = None
     speaker: bool | None = None
-    previous: datetime | None = None
-    for m in messages:
+    for m, opening in zip(messages, openings(messages), strict=True):
         out = bool(m.out)
-        if speaker is None or (previous and m.date - previous > NEW_TALK and out == speaker):
-            speaker, since = out, m.date
-        elif out != speaker:
+        if speaker is not None and out != speaker and not opening:
             waits[out].append((m.date - since).total_seconds() / 60)
+        if out != speaker or opening:
             speaker, since = out, m.date
-        previous = m.date
     return {
         side: round(statistics.median(found), 1) if found else None
         for side, found in (("owner", waits[True]), ("them", waits[False]))
@@ -176,13 +188,10 @@ def reply_minutes(messages: Sequence[Any]) -> dict[str, float | None]:
 
 
 def started_by(messages: Sequence[Any]) -> dict[str, int]:
-    """Who writes first after a pause."""
+    """Who starts the conversations."""
     count = {"owner": 0, "them": 0}
-    previous = None
-    for m in messages:
-        if previous is not None and m.date - previous > NEW_TALK:
-            count["owner" if m.out else "them"] += 1
-        previous = m.date
+    for m, opening in zip(messages, openings(messages), strict=True):
+        count["owner" if m.out else "them"] += opening
     return count
 
 

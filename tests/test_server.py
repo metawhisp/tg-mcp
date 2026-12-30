@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from dataclasses import replace
 from types import SimpleNamespace
@@ -98,7 +99,8 @@ class FakeClient:
     async def __call__(self, request):
         self.requests.append(request)
         answer = self.answers.get(type(request), True)
-        return answer(request) if callable(answer) else answer
+        answer = answer(request) if callable(answer) else answer
+        return await answer if inspect.isawaitable(answer) else answer
 
 
 class FakeTG:

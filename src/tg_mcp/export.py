@@ -1,4 +1,4 @@
-"""export_messages: the owner's own messages for a period, as JSONL.
+"""export_messages: messages for a period as JSONL, the owner's own or everybody's in named chats.
 
 Runs as a background job inside the server process, on the same Telegram
 connection, so the server keeps serving (and keeps queueing tags) meanwhile.
@@ -20,9 +20,9 @@ from telethon import utils
 from telethon.tl import types
 
 from .guard import private_dir
-from .serialize import display_name, iso, media_brief, reply_to_id
+from .serialize import display_name, has_login_codes, iso, media_brief, reply_to_id, sender_brief
 from .store import utcnow
-from .telegram import messages_by_owner
+from .telegram import messages_by_owner, messages_since
 
 log = logging.getLogger("tg_mcp.export")
 
@@ -45,11 +45,11 @@ class ExportJob:
         return asdict(self)
 
 
-def new_job(export_dir: Path, since: datetime, until: datetime | None) -> ExportJob:
+def new_job(export_dir: Path, since: datetime, until: datetime | None, everybody: bool = False) -> ExportJob:
     private_dir(export_dir)
     job_id = secrets.token_hex(4)
     stamp = f"{since:%Y%m%d}-{(until or datetime.now(since.tzinfo)):%Y%m%d}"
-    path = export_dir / f"my_messages_{stamp}_{job_id}.jsonl"
+    path = export_dir / f"{'' if everybody else 'my_'}messages_{stamp}_{job_id}.jsonl"
     return ExportJob(id=job_id, path=str(path), since=iso(since), until=iso(until) if until else None)
 
 
@@ -60,6 +60,7 @@ async def run_export(
     until: datetime | None,
     chat_refs: list[Any] | None,
     include_forwarded: bool,
+    everybody: bool = False,
 ) -> None:
     client = tg.client
     tmp = Path(job.path + ".part")
@@ -81,8 +82,12 @@ async def run_export(
                 kind = tg.chat_type(entity)
                 chat_id = utils.get_peer_id(entity)
                 title = "Saved Messages" if kind == "saved" else display_name(entity)
-                async for m in messages_by_owner(client, entity, tg.me.id, since=since, offset_date=until):
-                    if not isinstance(m, types.Message):
+                if everybody:
+                    found = messages_since(client, entity, since, offset_date=until)
+                else:
+                    found = messages_by_owner(client, entity, tg.me.id, since=since, offset_date=until)
+                async for m in found:
+                    if not isinstance(m, types.Message) or has_login_codes(m):
                         continue
                     if m.fwd_from is not None and not include_forwarded:
                         continue
@@ -97,6 +102,8 @@ async def run_export(
                         "forwarded": m.fwd_from is not None,
                         "media": (media_brief(m) or {}).get("type"),
                     }
+                    if everybody:
+                        record |= {"out": bool(m.out), "sender": sender_brief(m)}
                     fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                     job.messages += 1
                 job.chats_done += 1

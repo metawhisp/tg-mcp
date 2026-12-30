@@ -616,9 +616,13 @@ def build_server(app: App) -> MCPServer:
         since: Annotated[str, Field(description="Start of the period, ISO date/datetime (UTC if no offset)")],
         until: Annotated[str | None, Field(description="End of the period; default now")] = None,
         chats: Annotated[list[str | int] | None, Field(description="Only these chats; default all chats")] = None,
-        include_forwarded: bool = False,
+        include_forwarded: Annotated[bool, Field(description="Also what the owner forwarded")] = False,
+        everybody: Annotated[
+            bool, Field(description="Everybody's messages with their senders, forwards included; needs chats")
+        ] = False,
     ) -> CallToolResult:
-        """Export the owner's own messages for a period to a JSONL file in the export folder.
+        """Export the owner's own messages for a period, or whole chats with ``everybody``, to a
+        JSONL file in the export folder. Text only; media is named by its type.
         Runs in the background, one at a time, while the server keeps working; progress shows
         in status."""
         start = parse_when(since, "since")
@@ -627,13 +631,15 @@ def build_server(app: App) -> MCPServer:
             raise ValueError("until must be after since")
         if chats is not None and not chats:
             raise ValueError("chats is empty; omit it to export all chats")
+        if everybody and chats is None:
+            raise ValueError("name the chats to export with everybody's messages")
         if app.export_tasks:
             raise ValueError("an export is already running; see status")
-        job = new_job(cfg.export_dir, start, end)
+        job = new_job(cfg.export_dir, start, end, everybody)
         app.exports[job.id] = job
         while len(app.exports) > KEEP_EXPORTS:
             del app.exports[next(iter(app.exports))]
-        task = asyncio.create_task(run_export(tg, job, start, end, chats, include_forwarded))
+        task = asyncio.create_task(run_export(tg, job, start, end, chats, include_forwarded or everybody, everybody))
         app.export_tasks.add(task)
         task.add_done_callback(app.export_tasks.discard)
         return reply({"job": job.public()})
@@ -674,8 +680,7 @@ def build_server(app: App) -> MCPServer:
         details = {"text": text, "reply_to": reply_to, "topic_id": topic_id}
         with app.audit.attempt("save_draft", chat_id=chat_id, **details) as attempt:
             request = functions.messages.SaveDraftRequest(peer=entity, message=text, reply_to=reply_obj)
-            if not await app.client(request):
-                raise ValueError("Telegram did not save the draft")
+            await kit.change(request)
             attempt.done()
         return reply({"chat_id": chat_id, "saved": True, "cleared": text == ""})
 
@@ -742,7 +747,7 @@ def build_server(app: App) -> MCPServer:
 
         async def action(entity):
             reaction = [types.ReactionEmoji(emoticon=emoji)] if emoji else []
-            await app.client(functions.messages.SendReactionRequest(peer=entity, msg_id=message_id, reaction=reaction))
+            await kit.change(functions.messages.SendReactionRequest(peer=entity, msg_id=message_id, reaction=reaction))
             return {"message_id": message_id, "emoji": emoji}
 
         return reply(await kit.guarded("react", chat, {"message_id": message_id, "emoji": emoji}, action))
@@ -844,7 +849,7 @@ def build_server(app: App) -> MCPServer:
         users = await kit.people(list(members))
         details = {"title": title, "about": about}
         with app.audit.attempt("create_group", **details) as attempt:
-            result = await app.client(functions.channels.CreateChannelRequest(title=title, about=about, megagroup=True))
+            result = await kit.change(functions.channels.CreateChannelRequest(title=title, about=about, megagroup=True))
             chat_id = utils.get_peer_id(result.chats[0])
             attempt.done(result={"chat_id": chat_id})
         # From here on the group exists, so the answer names it whatever happens next:
@@ -882,7 +887,7 @@ def build_server(app: App) -> MCPServer:
 
         async def action(entity):
             only_group(entity)
-            invite_link = await app.client(functions.messages.ExportChatInviteRequest(peer=entity))
+            invite_link = await kit.change(functions.messages.ExportChatInviteRequest(peer=entity))
             return {"link": invite_link.link}
 
         return reply(await kit.guarded("create_invite_link", chat, {}, action, created_groups=True, secret=("link",)))
@@ -906,7 +911,7 @@ def build_server(app: App) -> MCPServer:
             only_group(entity)
             if isinstance(entity, types.Chat):
                 raise ValueError("this is a basic group, whose admins get every right at once; do it in a Telegram app")
-            await app.client(
+            await kit.change(
                 functions.channels.EditAdminRequest(
                     channel=utils.get_input_channel(entity),
                     user_id=utils.get_input_user(person),

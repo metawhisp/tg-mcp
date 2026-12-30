@@ -144,9 +144,11 @@ def test_after_the_answer_the_question_says_what_became_of_it():
 @pytest.mark.parametrize(
     ("said", "expected"),
     [
-        *[(t, "yes") for t in ("да", "Да.", " ДА ", "ок", "yes", "OK!", "+", "👍")],
+        *[(t, "yes") for t in ("да", "Да.", " ДА ", "yes", "Yes!")],
         *[(t, "no") for t in ("нет", "Нет.", "no", "-", "не надо")],
-        *[(t, "comment") for t in ("да, но короче", "дай подумать", "", "да нет", "ок?", "завтра")],
+        *[(t, "comment") for t in ("да, но короче", "дай подумать", "", "да нет", "да?", "завтра")],
+        # The question names one word that sends; these would be guesses.
+        *[(t, "comment") for t in ("ок", "OK", "+", "👍", "давай", "отправь", "send")],
     ],
 )
 def test_only_a_plain_yes_is_a_yes(said, expected):
@@ -284,7 +286,8 @@ async def test_yes_sends_exactly_what_was_shown_to_whom_it_was_shown(asks):
     question = phone.saved[100].message
     assert text in question and "@friend, id 2000" in question
     assert phone.edits[-1].startswith("✅ Отправлено")
-    asked, went = journal(app)
+    asked, went, card = journal(app)
+    assert (card["chat_id"], card["question_id"], card["card"], card["ok"]) == (OWNER_ID, 100, "sent", True)
     assert (asked["chat_id"], asked["to"], asked["result"]["outcome"]) == (OWNER_ID, OTHER_ID, "yes")
     assert (went["chat_id"], went["text"], went["approved_by_message"], went["ok"]) == (OTHER_ID, text, 101, True)
     assert app.tg.queues == []
@@ -386,12 +389,14 @@ async def test_the_owner_must_be_reachable_and_the_level_enough(asks):
 
 
 async def test_a_question_that_never_arrives_is_recalled(asks):
-    _, phone, server = asks()
+    app, phone, server = asks()
     phone.deliver = False
     with pytest.raises(ToolError, match="did not deliver"):
         await ask(server)
     (request,) = phone.requests
     assert isinstance(request, functions.messages.DeleteScheduledMessagesRequest) and request.id == [9]
+    line = journal(app)[-1]
+    assert (line["recalled_reminder"], line["ok"]) == (9, True)
 
 
 async def test_a_call_that_is_given_up_leaves_no_open_question(asks):
@@ -446,11 +451,6 @@ def test_the_longest_question_fits_into_one_message():
     assert timedelta(seconds=10) < tools_voice.REMINDER_LEAD
 
 
-@pytest.mark.parametrize("said", ["отправь", "Отправляй!", "давай", "send"])
-def test_other_plain_ways_to_say_yes(said):
-    assert approve.verdict(said) == "yes"
-
-
 async def test_a_text_telegram_changed_on_the_way_is_not_sent(asks):
     """The owner must see exactly what goes out; if Telegram cleaned the text, they did not."""
     _, phone, server = asks(says("да"))
@@ -474,6 +474,8 @@ async def test_the_text_is_cleaned_the_way_telegram_does_it_before_the_owner_see
 
 
 async def test_no_yes_counts_after_the_time_the_owner_was_told(asks, monkeypatch):
+    start = datetime(2099, 1, 1, 18, 0, 45, tzinfo=UTC)
+    monkeypatch.setattr(tools_voice, "now", lambda: start)
     waits = []
     _, _, server = asks()
     fast = approve.watch
@@ -481,9 +483,43 @@ async def test_no_yes_counts_after_the_time_the_owner_was_told(asks, monkeypatch
     async def noted(queue, fetch, fits, timeout, poll=approve.POLL_S):
         waits.append(timeout)
         if len(waits) == 1:
-            monkeypatch.setattr(tools_voice, "now", lambda: datetime.now(UTC) + timedelta(seconds=40))
+            monkeypatch.setattr(tools_voice, "now", lambda: start + timedelta(seconds=40))
         return await fast(queue, fetch, fits, timeout, poll)
 
     monkeypatch.setattr(approve, "watch", noted)
     await ask(server)
-    assert 30 < waits[1] < 40, "the question came 25 s later than planned; 60 s were promised from the plan"
+    assert waits[1] == 35, "the question came 25 s later than planned; 60 s were promised from the plan"
+
+
+async def test_the_first_answer_counts_even_if_its_update_was_lost(asks):
+    def refuses_then_agrees(*, live):
+        def then(phone, question):
+            phone.put(answer("нет", to=question.id, mid=question.id + 1), live=False)
+            phone.put(answer("да", to=question.id, mid=question.id + 2), live=live)
+
+        return then
+
+    for live in (False, True):
+        _, phone, server = asks(refuses_then_agrees(live=live))
+        assert (await ask(server))["outcome"] == "no" and phone.out == []
+
+
+async def test_a_yes_that_was_taken_back_sends_nothing(asks):
+    def thinks_again(phone, question):
+        says("да")(phone, question)
+        del phone.saved[question.id + 1]
+
+    _, phone, server = asks(thinks_again)
+    out = await ask(server)
+    assert (out["sent"], out["outcome"]) == (False, "no") and phone.out == []
+
+
+async def test_a_yes_after_the_time_on_the_question_sends_nothing(asks, monkeypatch):
+    start = datetime(2099, 1, 1, 18, 0, 25, tzinfo=UTC)
+    monkeypatch.setattr(tools_voice, "now", lambda: start)
+    late = datetime(2099, 1, 1, 18, 2, 0, tzinfo=UTC)
+    _, phone, server = asks(says("да", date=late))
+    assert (await ask(server))["outcome"] == "timeout" and phone.out == []
+    assert f"до {late.astimezone():%H:%M}," in phone.saved[100].message, "the whole minute shown is the real end"
+    _, phone, server = asks(says("да", date=late - timedelta(seconds=1)))
+    assert (await ask(server))["sent"] is True
