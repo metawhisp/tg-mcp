@@ -42,7 +42,9 @@ log = logging.getLogger("tg_mcp.kit")
 MAX_TEXT = 4096
 MAX_CAPTION = 1024
 MAX_ANSWER = 40_000  # characters of messages in one answer; clients cut or refuse much longer ones
-CLOSEST, FARTHEST = timedelta(seconds=40), timedelta(days=366)  # the end of a ban, with a margin for the way
+# The end of a ban when it is sent. Telegram's limit is 30 seconds; the rest is for a lost connection,
+# after which Telethon sends the same bytes again.
+CLOSEST, FARTHEST = timedelta(minutes=2), timedelta(days=366)
 FOREVER = datetime(2038, 1, 1, tzinfo=UTC)  # what the apps set for "forever"
 HEARTBEAT_S = 30.0  # clients drop a call that stays silent for minutes
 
@@ -197,22 +199,27 @@ class TimedRights(types.ChatBannedRights):
     waits out a rate limit and sends the same request again."""
 
     def _bytes(self) -> bytes:
-        until = end_of(self)
-        if until and not CLOSEST <= until - datetime.now(UTC) <= FARTHEST:
-            raise TooClose("the end is too close by now, or too far: Telegram would take it for forever")
+        until = self.until_date
+        if until and until.year > 1970 and until < FOREVER:
+            left = until - datetime.now(UTC)
+            if left > FARTHEST:
+                raise ValueError("the end is more than 366 days ahead: Telegram would take it for forever")
+            if left < CLOSEST:
+                raise TooClose("the end is too close by now: Telegram would take it for forever")
         return super()._bytes()
 
 
 def end_of(rights: types.ChatBannedRights) -> datetime | None:
-    """When restrictions end; None for never, which Telegram writes as 1970 or 2038."""
+    """When restrictions end; None for never: 1970, 2038 or anything more than 366 days ahead."""
     until = rights.until_date
-    return until if until and until.year > 1970 and until < FOREVER else None
+    return until if until and until.year > 1970 and until - datetime.now(UTC) <= FARTHEST else None
 
 
 def timed(request: Any) -> Any:
     """The same request; an end of restrictions in it is checked when it goes out."""
-    if isinstance(request, functions.channels.EditBannedRequest):
-        request.banned_rights = TimedRights(**vars(request.banned_rights))
+    rights = getattr(request, "banned_rights", None)
+    if isinstance(rights, types.ChatBannedRights):
+        request.banned_rights = TimedRights(**vars(rights))
     return request
 
 

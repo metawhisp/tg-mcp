@@ -162,7 +162,7 @@ async def test_checking_a_login_leaves_missed_updates_to_the_server(tmp_path, mo
 async def test_a_ban_is_not_repeated_once_its_end_is_too_close(monkeypatch):
     """Telethon waits out a rate limit and sends the same request again, by then with an end that
     Telegram takes for "forever"."""
-    until = datetime.now(UTC) + timedelta(seconds=65)
+    until = datetime.now(UTC) + timedelta(minutes=5)
     waited = timedelta()
 
     class Clock(datetime):
@@ -180,7 +180,7 @@ async def test_a_ban_is_not_repeated_once_its_end_is_too_close(monkeypatch):
         def send(self, request, ordered=False):
             sent.append(bytes(request))
             answer = asyncio.get_running_loop().create_future()
-            answer.set_exception(errors.FloodWaitError(request, capture=45))
+            answer.set_exception(errors.FloodWaitError(request, capture=60))
             return answer
 
     monkeypatch.setattr(kit, "datetime", Clock)
@@ -189,4 +189,4 @@ async def test_a_ban_is_not_repeated_once_its_end_is_too_close(monkeypatch):
     ban = functions.channels.EditBannedRequest(where, who, types.ChatBannedRights(until, view_messages=True))
     with pytest.raises(kit.TooClose):
         await TelegramClient(None, 1, "x")._call(Sender(), kit.timed(ban))
-    assert len(sent) == 1 and waited == timedelta(seconds=45)
+    assert len(sent) == 3 and waited == timedelta(minutes=3)

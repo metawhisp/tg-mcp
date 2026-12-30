@@ -4,6 +4,7 @@ keeps to the access level, the send list and the journal."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import shutil
 import subprocess
@@ -1201,12 +1202,12 @@ async def test_the_waveform_is_read_piece_by_piece_and_a_long_recording_refused(
 async def test_a_ban_that_waited_too_long_does_not_become_forever(with_tools, monkeypatch):
     """Telegram takes less than 30 seconds for "forever"."""
     app, tg = with_tools()
-    soon = (datetime.now(UTC) + timedelta(seconds=65)).isoformat()
+    soon = (datetime.now(UTC) + timedelta(minutes=6)).isoformat()
 
     class Later(datetime):
         @classmethod
         def now(cls, tz=None):
-            return datetime.now(tz) + timedelta(seconds=40)
+            return datetime.now(tz) + timedelta(minutes=5)
 
     def slow(_):
         monkeypatch.setattr(kit, "datetime", Later)
@@ -1218,7 +1219,7 @@ async def test_a_ban_that_waited_too_long_does_not_become_forever(with_tools, mo
     assert changing(tg.client) == []
 
 
-async def test_a_mute_does_not_change_the_end_of_other_restrictions(with_tools):
+async def test_a_mute_does_not_change_the_end_of_other_restrictions(with_tools, monkeypatch):
     """A member has one end for all restrictions."""
     app, tg = with_tools()
     forever = datetime.fromtimestamp(2**31 - 1, UTC)
@@ -1241,12 +1242,29 @@ async def test_a_mute_does_not_change_the_end_of_other_restrictions(with_tools):
     tg.client.answers[functions.channels.GetParticipantRequest] = standing(
         types.ChatBannedRights(forever, pin_messages=True, send_messages=True)
     )
-    monkeyed = FORUM.default_banned_rights
-    FORUM.default_banned_rights = types.ChatBannedRights(None, pin_messages=True)
-    try:
+    remembered = types.ChatBannedRights(None, invite_users=True, pin_messages=True)
+    monkeypatch.setattr(FORUM, "default_banned_rights", remembered)
+    fresh = copy.copy(FORUM)
+    fresh.default_banned_rights = types.ChatBannedRights(None, pin_messages=True)
+    full = SimpleNamespace(full_chat=SimpleNamespace(about=""), chats=[fresh])
+    tg.client.answers[functions.channels.GetFullChannelRequest] = full
+    await call(app, "restrict_member", **mute, until=until.isoformat())
+    # What everybody may do again by now does matter.
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(
+        types.ChatBannedRights(forever, invite_users=True, send_messages=True)
+    )
+    with pytest.raises(ToolError, match=r"invite_users.*one end"):
         await call(app, "restrict_member", **mute, until=until.isoformat())
-    finally:
-        FORUM.default_banned_rights = monkeyed
+
+
+@pytest.mark.parametrize("action", ["unmute", "kick"])
+async def test_an_end_beyond_a_year_is_forever(with_tools, action):
+    app, tg = with_tools()
+    now = types.ChatBannedRights(datetime.now(UTC) + timedelta(days=400), invite_users=True)
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(now)
+    await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action=action)
+    last = changing(tg.client)[-1].banned_rights
+    assert last.invite_users and last.until_date is None
 
 
 async def test_a_new_contact_needs_the_send_list_and_a_new_name_does_not(with_tools):
@@ -1288,17 +1306,19 @@ async def test_a_kick_given_up_halfway_leaves_the_ban_in_the_journal(with_tools)
     assert "already changed: banned" in journal(app)[-1]["error"]
 
 
-async def test_a_plain_ban_with_an_end_too_close_is_refused(with_tools):
+@pytest.mark.parametrize(
+    ("name", "params"),
+    [
+        ("channels.editBanned", {"channel": FORUM_ID, "participant": "@friend"}),
+        ("messages.editChatDefaultBannedRights", {"peer": FORUM_ID}),
+    ],
+)
+@pytest.mark.parametrize("ahead", [timedelta(seconds=90), timedelta(days=400)])
+async def test_a_plain_call_with_an_end_that_means_forever_is_refused(with_tools, name, params, ahead):
     app, tg = with_tools()
-    soon = (datetime.now(UTC) + timedelta(seconds=20)).isoformat()
-    rights = {"_": "ChatBannedRights", "until_date": soon, "view_messages": True}
-    with pytest.raises(ToolError, match="too close"):
-        await call(
-            app,
-            "run_action",
-            name="channels.editBanned",
-            params={"channel": FORUM_ID, "participant": "@friend", "banned_rights": rights},
-        )
+    rights = {"_": "ChatBannedRights", "until_date": (datetime.now(UTC) + ahead).isoformat(), "send_messages": True}
+    with pytest.raises(ToolError, match="take it for forever"):
+        await call(app, "run_action", name=name, params={**params, "banned_rights": rights})
     assert changing(tg.client) == []
 
 

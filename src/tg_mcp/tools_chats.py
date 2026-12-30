@@ -41,7 +41,7 @@ User = Annotated[str | int, Field(description='"@username" or numeric user id')]
 FolderKind = Literal["contacts", "non_contacts", "groups", "channels", "bots"]
 FolderSkip = Literal["muted", "read", "archived"]
 # A ban or mute Telegram ends by itself lasts 30 seconds to 366 days; both sides with a margin.
-SHORTEST, LONGEST = timedelta(minutes=1), timedelta(days=365)
+SHORTEST, LONGEST = timedelta(minutes=5), timedelta(days=365)
 MAX_FOLDER_NAME = 12
 STATS_POSTS = 100
 ALBUM = 10  # messages in one album, at most
@@ -539,7 +539,7 @@ def register(kit: Kit) -> None:
             Literal["mute", "unmute", "kick", "ban", "unban"],
             Field(description="mute: can read but not write; kick: out, may come back; ban: out for good"),
         ],
-        until: Annotated[str | None, Field(description="End of a mute or ban, ISO datetime; default forever")] = None,
+        until: Annotated[str | None, Field(description="End of a mute or ban, ISO, 5 minutes to a year ahead; default forever")] = None,
     ) -> CallToolResult:
         """Mute, kick or ban a member of a group or channel the owner runs, or take that back.
         Unmuting gives back only writing, and only unban lets a banned person in again."""
@@ -548,7 +548,7 @@ def register(kit: Kit) -> None:
             raise ValueError("until goes only with mute and ban")
         end = parse_when(until, "until", need_zone=True).replace(microsecond=0) if until else None
         if end and not SHORTEST <= end - datetime.now(UTC) <= LONGEST:
-            raise ValueError("until must be 1 minute to 365 days ahead: Telegram takes anything else for forever")
+            raise ValueError("until must be 5 minutes to 365 days ahead: Telegram takes anything else for forever")
         target, name = utils.get_input_peer(person), display_name(person)
         orders: list[types.ChatBannedRights] = []
 
@@ -569,7 +569,9 @@ def register(kit: Kit) -> None:
             if now is None and action in ("unmute", "kick"):
                 raise ValueError(f"{name} is not in this chat")
             if action == "mute" and now and end_of(now) != end:
-                everybody = getattr(entity, "default_banned_rights", None)  # apps copy these into every restriction
+                # Apps copy what is closed for everybody into every restriction.
+                chats = (await kit.full_chat(entity)).chats
+                everybody = next((c.default_banned_rights for c in chats if c.id == entity.id), None)
                 here = {k for k, v in vars(now).items() if v is True and not getattr(everybody, k, None)}
                 # Who is muted already gets a new end; a ban on photos alone is a restriction of its own.
                 others = sorted(here - {*WRITING} if now.send_messages else here)
@@ -583,7 +585,7 @@ def register(kit: Kit) -> None:
             orders.extend(
                 {
                     "mute": lambda: [writing(now or FREE, closed=True, until=end)],
-                    "unmute": lambda: [writing(now, closed=False, until=now.until_date)],
+                    "unmute": lambda: [writing(now, closed=False, until=end_of(now))],
                     "kick": lambda: [gone, now],
                     "ban": lambda: [gone],
                     "unban": lambda: [FREE],
@@ -618,7 +620,9 @@ def register(kit: Kit) -> None:
             return None
         if isinstance(found, types.ChannelParticipantLeft):
             return None
-        return getattr(found, "banned_rights", None) or FREE
+        rights = copy.copy(getattr(found, "banned_rights", None) or FREE)
+        rights.until_date = end_of(rights)
+        return rights
 
     @add(READ, listed=False)
     async def admin_log(chat: Chat, query: str = "", limit: Annotated[int, Field(ge=1, le=100)] = 30) -> CallToolResult:
