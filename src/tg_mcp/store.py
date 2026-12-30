@@ -1,5 +1,6 @@
 """SQLite state: whose account this is, the owner's mention queue, the transcript cache, the
-groups this server created and the accounts behind the usernames in ``access.send_to``.
+groups this server created, the accounts behind the usernames in ``access.send_to`` and the open
+loops the owner has closed by hand.
 
 The queue is the source of truth for tags. Rows are written by the Telegram
 event handler whether or not any MCP client is connected, survive restarts,
@@ -60,6 +61,12 @@ CREATE TABLE IF NOT EXISTS send_to_pins (
     entry     TEXT PRIMARY KEY,
     chat_id   INTEGER NOT NULL,
     pinned_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS closed_loops (
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    closed_at  TEXT NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
 );
 """
 
@@ -254,6 +261,26 @@ class Store:
         with self._lock:
             row = self._db.execute("SELECT 1 FROM created_groups WHERE chat_id = ?", (chat_id,)).fetchone()
         return row is not None
+
+    # -- closed loops ---------------------------------------------------------
+
+    def close_loop(self, chat_id: int, message_id: int) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO closed_loops (chat_id, message_id, closed_at) VALUES (?, ?, ?)",
+                (chat_id, message_id, utcnow()),
+            )
+
+    def reopen_loop(self, chat_id: int, message_id: int) -> bool:
+        with self._lock, self._db:
+            where = (chat_id, message_id)
+            return self._db.execute("DELETE FROM closed_loops WHERE chat_id = ? AND message_id = ?", where).rowcount > 0
+
+    def closed_loops(self, chat_id: int) -> set[int]:
+        """The messages of a chat whose loops the owner has closed."""
+        with self._lock:
+            rows = self._db.execute("SELECT message_id FROM closed_loops WHERE chat_id = ?", (chat_id,))
+            return {row[0] for row in rows}
 
 
 def _mention_row(row: sqlite3.Row) -> dict[str, Any]:

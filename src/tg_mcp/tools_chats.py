@@ -16,7 +16,7 @@ from .config import Access
 from .guard import Denied
 from .kit import DESTRUCTIVE, LOCAL, READ, WRITE, Chat, Kit, fit, only_group, parse_when, reply
 from .rawcall import to_json
-from .serialize import display_name, iso, message_link, usernames
+from .serialize import display_name, iso, message_link, person_brief
 from .telegram import INVITE_LINK
 
 User = Annotated[str | int, Field(description='"@username" or numeric user id')]
@@ -160,10 +160,6 @@ def register(kit: Kit) -> None:
             await client(functions.messages.UpdateDialogFilterRequest(folder_id))
             attempt.done()
         return reply({"deleted": folder_id, "name": folder.title.text})
-
-    def person_brief(user: Any) -> dict[str, Any]:
-        names = usernames(user)
-        return {"id": utils.get_peer_id(user), "name": display_name(user), "username": names[0] if names else None}
 
     @add(READ, listed=False)
     async def list_contacts(

@@ -84,6 +84,11 @@ def chat_brief(entity: Any, me_id: int | None = None) -> dict[str, Any]:
     }
 
 
+def person_brief(user: Any) -> dict[str, Any]:
+    names = usernames(user)
+    return {"id": utils.get_peer_id(user), "name": display_name(user), "username": names[0] if names else None}
+
+
 def message_link(entity: Any, message_id: int, topic: int | None = None) -> str | None:
     """The t.me link of a message; private chats and basic groups have none."""
     if not isinstance(entity, types.Channel):

@@ -314,4 +314,4 @@ async def test_a_rate_limit_does_not_lose_what_was_read(followed):
     tg.client.failing[last] = limit
     out = await look(app)
     assert out["channels_read"] == 3 and out["stories_total"] == 1
-    assert out["not_read"] == [{"channel": "Channel 4", "why": "Telegram rate limit: retry in 90 s"}]
+    assert out["not_read"] == [{"chat": "Channel 4", "why": "Telegram rate limit: retry in 90 s"}]
