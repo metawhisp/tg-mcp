@@ -247,10 +247,11 @@ class Phone(FakeClient):
         self.put(question)
         asyncio.get_running_loop().call_soon(self.then, self, question)
 
-    async def get_messages(self, entity, *, ids=None, limit=None, min_id=0, reverse=False):
+    async def get_messages(self, entity, *, ids=None, limit=None, min_id=0, max_id=0, reverse=False):
         if ids is not None:
             return self.saved.get(ids) or self.messages.get(ids)
-        return [m for i, m in sorted(self.saved.items(), reverse=not reverse) if i > min_id][:limit]
+        found = sorted(self.saved.items(), reverse=not reverse)
+        return [m for i, m in found if i > min_id and (not max_id or i < max_id)][:limit]
 
     async def edit_message(self, entity, message_id, text, **kw):
         assert utils.get_peer_id(entity) == OWNER_ID
@@ -519,6 +520,26 @@ async def test_the_first_answer_counts_among_hundreds_of_notes(asks):
 
     _, phone, server = asks(busy)
     assert (await ask(server))["outcome"] == "no" and phone.out == []
+
+
+async def test_a_yes_after_thousands_of_notes_is_found(asks):
+    def busy(phone, question):
+        for n in range(1, 1200):
+            phone.put(make_message("note", id=question.id + n, peer=ME, sender=OWNER_ID, out=True), live=False)
+        phone.put(answer("да", to=question.id, mid=question.id + 1200))
+
+    _, _, server = asks(busy)
+    assert (await ask(server))["sent"] is True
+
+
+async def test_another_reminder_is_not_taken_for_the_question(asks):
+    app, phone, server = asks()
+    phone.deliver = False
+    mine, other = types.UpdateDeleteScheduledMessages(ME, [9]), types.UpdateDeleteScheduledMessages(ME, [10], [141])
+    phone.answers[functions.messages.DeleteScheduledMessagesRequest] = types.Updates([mine, other], [], [], None, 0)
+    with pytest.raises(ToolError, match="did not deliver"):
+        await ask(server)
+    assert phone.edits == [] and journal(app)[-1]["result"] == "recalled"
 
 
 async def test_a_reminder_that_went_out_before_its_recall_is_marked(asks):

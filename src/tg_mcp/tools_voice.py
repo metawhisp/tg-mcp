@@ -24,7 +24,7 @@ from .telegram import messages_by_owner
 MAX_SCAN = 10_000  # messages of a chat looked through for the owner's own
 KEEP_S = 600  # a draft is usually checked several times in a row
 REMINDER_LEAD = timedelta(seconds=15)  # sooner than about ten seconds Telegram sends at once
-MAX_NOTES = 1000  # in Saved Messages after a question, to look for the answer among
+PAGE = 100  # messages in one request
 DELIVERY_S = 75.0  # for the reminder to arrive
 
 
@@ -94,8 +94,11 @@ def register(kit: Kit) -> None:
                 with audit.attempt("send_after_yes", chat_id=kit.me_id, recalled_reminder=scheduled_id) as attempt:
                     request = functions.messages.DeleteScheduledMessagesRequest(peer=tg.me, id=[scheduled_id])
                     gone, went = unscheduled(await kit.change(request), kit.me_id)
-                    attempt.done(result="recalled" if scheduled_id in gone else "sent" if went else "not confirmed")
-                for message_id in went.values():
+                    message_id = went.get(scheduled_id)
+                    attempt.done(
+                        result="sent" if message_id else "recalled" if scheduled_id in gone else "not confirmed"
+                    )
+                if message_id:
                     await set_card(card, message_id, "stopped")
             except (OSError, errors.RPCError) as exc:
                 approve.log.warning("the reminder was not recalled: %s", type(exc).__name__)
@@ -157,9 +160,15 @@ def register(kit: Kit) -> None:
 
         async def latest(after: int = 0) -> list[Any]:
             """What came after a message, the earliest first: of two answers the first one counts."""
-            if after:
-                return await client.get_messages(tg.me, limit=MAX_NOTES, min_id=after, reverse=True)
-            return await client.get_messages(tg.me, limit=30)
+            if not after:
+                return await client.get_messages(tg.me, limit=30)
+            found: list[Any] = []
+            while True:
+                page = await client.get_messages(tg.me, limit=PAGE, min_id=after, reverse=True)
+                found += page
+                if len(page) < PAGE or any(answers(m) for m in page):
+                    return found
+                after = page[-1].id
 
         def answers(m: Any) -> bool:
             return approve.is_answer(m, question.id, kit.me_id) and m.date < card.until

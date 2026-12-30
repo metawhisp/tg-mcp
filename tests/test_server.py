@@ -97,6 +97,8 @@ class FakeClient:
         self.sent.append(("edit", msg, text))
 
     async def __call__(self, request):
+        if rights := getattr(request, "banned_rights", None):
+            bytes(rights)  # as Telethon does before it sends
         self.requests.append(request)
         answer = self.answers.get(type(request), True)
         answer = answer(request) if callable(answer) else answer

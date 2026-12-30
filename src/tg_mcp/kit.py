@@ -14,7 +14,7 @@ import json
 import logging
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -42,6 +42,8 @@ log = logging.getLogger("tg_mcp.kit")
 MAX_TEXT = 4096
 MAX_CAPTION = 1024
 MAX_ANSWER = 40_000  # characters of messages in one answer; clients cut or refuse much longer ones
+CLOSEST, FARTHEST = timedelta(seconds=40), timedelta(days=366)  # the end of a ban, with a margin for the way
+FOREVER = datetime(2038, 1, 1, tzinfo=UTC)  # what the apps set for "forever"
 HEARTBEAT_S = 30.0  # clients drop a call that stays silent for minutes
 
 Chat = Annotated[
@@ -183,6 +185,35 @@ def agreed(answer: Any) -> Any:
     if answer is False:
         raise ValueError("Telegram answered no: it is so already, or it refused without giving a reason")
     return answer
+
+
+class TooClose(ValueError):
+    """The end of a ban is so near that Telegram would take it for "never"."""
+
+
+class TimedRights(types.ChatBannedRights):
+    """Restrictions that are not sent with an end Telegram takes for forever: less than 30 seconds
+    or more than 366 days ahead. Looked at whenever a request becomes bytes, because Telethon
+    waits out a rate limit and sends the same request again."""
+
+    def _bytes(self) -> bytes:
+        until = end_of(self)
+        if until and not CLOSEST <= until - datetime.now(UTC) <= FARTHEST:
+            raise TooClose("the end is too close by now, or too far: Telegram would take it for forever")
+        return super()._bytes()
+
+
+def end_of(rights: types.ChatBannedRights) -> datetime | None:
+    """When restrictions end; None for never, which Telegram writes as 1970 or 2038."""
+    until = rights.until_date
+    return until if until and until.year > 1970 and until < FOREVER else None
+
+
+def timed(request: Any) -> Any:
+    """The same request; an end of restrictions in it is checked when it goes out."""
+    if isinstance(request, functions.channels.EditBannedRequest):
+        request.banned_rights = TimedRights(**vars(request.banned_rights))
+    return request
 
 
 def unscheduled(answer: Any, chat_id: int) -> tuple[set[int], dict[int, int]]:
@@ -364,7 +395,7 @@ class Kit:
 
     async def change(self, request: Any) -> Any:
         """Send a request that changes something, and take no for no."""
-        return agreed(await self.client(request))
+        return agreed(await self.client(timed(request)))
 
     async def check_target(self, tool: str, entity: Any, details: dict[str, Any], *, created_groups=False) -> int:
         """The chat id, if this server may write there."""

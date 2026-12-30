@@ -32,7 +32,7 @@ from .catalog import (
 )
 from .config import Access
 from .guard import Denied, inside, not_secret
-from .kit import MAX_ANSWER, Kit, agreed, parse_when
+from .kit import MAX_ANSWER, Kit, agreed, parse_when, timed
 from .serialize import HIDDEN, SERVICE_ACCOUNTS, has_login_codes, iso
 
 _REQUIRED = object()
@@ -42,6 +42,7 @@ CHANGES_TEXT = {
     "messages.deleteMessages": None,
     "messages.deleteScheduledMessages": "peer",
     "messages.deleteQuickReplyMessages": None,
+    "messages.deleteQuickReplyShortcut": None,
     "channels.deleteMessages": "channel",
 }
 # What a reading method means when these are left out: from the start, no filter.
@@ -345,7 +346,8 @@ async def texts_before(kit: Kit, method: Method, request: TLRequest) -> list[dic
     if method.name not in CHANGES_TEXT:
         return []
     chat = getattr(request, CHANGES_TEXT[method.name] or "", None)
-    ids = request.id if isinstance(request.id, list) else [request.id]
+    ids = getattr(request, "id", None)  # none: everything under a quick reply
+    ids = [ids] if isinstance(ids, int) else ids
     # Scheduled messages and quick replies have numbers of their own.
     quick = getattr(request, "quick_reply_shortcut_id", None) or getattr(request, "shortcut_id", None)
     if quick:
@@ -375,7 +377,7 @@ def _check_open(kit: Kit, method: Method) -> None:
 
 async def _invoke(kit: Kit, request: TLRequest) -> Any:
     try:
-        return await kit.client(request)
+        return await kit.client(timed(request))
     except errors.StatsMigrateError as exc:  # statistics live on another server; Telethon's get_stats does the same
         sender = await kit.client._borrow_exported_sender(exc.dc)
         try:

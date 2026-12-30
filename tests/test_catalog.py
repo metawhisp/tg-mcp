@@ -605,6 +605,7 @@ async def test_plain_calls_wait_for_a_tool_that_reads_and_writes_back(tmp_path):
     [
         ("messages.editMessage", {"peer": "me", "id": 5, "message": "new", "quick_reply_shortcut_id": 7}),
         ("messages.deleteQuickReplyMessages", {"shortcut_id": 7, "id": [5]}),
+        ("messages.deleteQuickReplyShortcut", {"shortcut_id": 7}),
     ],
 )
 async def test_the_old_text_of_a_quick_reply_is_its_own(tmp_path, name, params):

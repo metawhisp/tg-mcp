@@ -17,7 +17,7 @@ from telethon import errors, functions, utils
 from telethon.tl import types
 from test_server import FakeClient, journal, make_app, payload
 
-from tg_mcp import catalog, kit, tools_chats, video
+from tg_mcp import catalog, kit, video
 from tg_mcp.config import Access
 from tg_mcp.server import build_server
 
@@ -1209,7 +1209,7 @@ async def test_a_ban_that_waited_too_long_does_not_become_forever(with_tools, mo
             return datetime.now(tz) + timedelta(seconds=40)
 
     def slow(_):
-        monkeypatch.setattr(tools_chats, "datetime", Later)
+        monkeypatch.setattr(kit, "datetime", Later)
         return standing()
 
     tg.client.answers[functions.channels.GetParticipantRequest] = slow
@@ -1259,6 +1259,7 @@ async def test_a_new_contact_needs_the_send_list_and_a_new_name_does_not(with_to
     known = make_user(OTHER_ID, username="friend")
     known.contact = True
     tg.by_ref["@friend"] = tg.by_ref[OTHER_ID] = known
+    tg.client.answers[functions.users.GetUsersRequest] = [known]
     await call(app, "add_contact", user="@friend", first_name="Ann")
     assert len(changing(tg.client)) == 1
 
@@ -1285,3 +1286,50 @@ async def test_a_kick_given_up_halfway_leaves_the_ban_in_the_journal(with_tools)
     with pytest.raises(asyncio.CancelledError):
         await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="kick")
     assert "already changed: banned" in journal(app)[-1]["error"]
+
+
+async def test_a_plain_ban_with_an_end_too_close_is_refused(with_tools):
+    app, tg = with_tools()
+    soon = (datetime.now(UTC) + timedelta(seconds=20)).isoformat()
+    rights = {"_": "ChatBannedRights", "until_date": soon, "view_messages": True}
+    with pytest.raises(ToolError, match="too close"):
+        await call(
+            app,
+            "run_action",
+            name="channels.editBanned",
+            params={"channel": FORUM_ID, "participant": "@friend", "banned_rights": rights},
+        )
+    assert changing(tg.client) == []
+
+
+@pytest.mark.parametrize("action", ["unmute", "kick"])
+async def test_restrictions_about_to_end_are_not_given_back(with_tools, action):
+    app, tg = with_tools()
+    soon = datetime.now(UTC) + timedelta(seconds=10)
+    now = types.ChatBannedRights(soon, invite_users=True, send_messages=True)
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(now)
+    await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action=action)
+    last = changing(tg.client)[-1].banned_rights
+    assert not last.invite_users and not last.send_messages and last.until_date is None
+
+
+async def test_a_short_mute_does_not_open_what_was_closed_forever(with_tools):
+    app, tg = with_tools()
+    now = types.ChatBannedRights(datetime.fromtimestamp(2**31 - 1, UTC), send_photos=True)
+    tg.client.answers[functions.channels.GetParticipantRequest] = standing(now)
+    until = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    mute = {"chat": FORUM_ID, "user": "@friend", "action": "mute"}
+    with pytest.raises(ToolError, match=r"send_photos.*one end"):
+        await call(app, "restrict_member", **mute, until=until)
+    await call(app, "restrict_member", **mute)
+    assert changing(tg.client)[-1].banned_rights.send_plain
+
+
+async def test_whether_somebody_is_a_contact_is_asked_afresh(with_tools):
+    app, tg = with_tools(send_to=("me",))
+    remembered = make_user(OTHER_ID, username="friend")
+    remembered.contact = True
+    tg.by_ref["@friend"] = tg.by_ref[OTHER_ID] = remembered
+    tg.client.answers[functions.users.GetUsersRequest] = [make_user(OTHER_ID, username="friend")]
+    with pytest.raises(ToolError, match=r"not in access\.send_to"):
+        await call(app, "add_contact", user="@friend", first_name="Ann")

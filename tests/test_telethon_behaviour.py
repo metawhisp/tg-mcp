@@ -3,16 +3,17 @@ library does with a request, which a fake client would hide."""
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import OTHER_ID, OWNER_ID, make_message, make_user
-from telethon import TelegramClient, functions
+from telethon import TelegramClient, errors, functions
 from telethon.sessions import SQLiteSession
 from telethon.tl import types
 from test_server import make_app, payload
 
-from tg_mcp import cli
+from tg_mcp import cli, kit
 from tg_mcp.config import Access, load_config
 from tg_mcp.export import new_job, run_export
 from tg_mcp.server import build_server
@@ -156,3 +157,36 @@ async def test_checking_a_login_leaves_missed_updates_to_the_server(tmp_path, mo
     assert await cli.login(cfg) == 0 and "Already logged in" in capsys.readouterr().out
     states = dict(SQLiteSession(str(cfg.session_path.with_suffix(""))).get_update_states())
     assert list(states) == [0] and states[0].pts == 100
+
+
+async def test_a_ban_is_not_repeated_once_its_end_is_too_close(monkeypatch):
+    """Telethon waits out a rate limit and sends the same request again, by then with an end that
+    Telegram takes for "forever"."""
+    until = datetime.now(UTC) + timedelta(seconds=65)
+    waited = timedelta()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + waited
+
+    async def sleep(seconds):
+        nonlocal waited
+        waited += timedelta(seconds=seconds)
+
+    sent = []
+
+    class Sender:
+        def send(self, request, ordered=False):
+            sent.append(bytes(request))
+            answer = asyncio.get_running_loop().create_future()
+            answer.set_exception(errors.FloodWaitError(request, capture=45))
+            return answer
+
+    monkeypatch.setattr(kit, "datetime", Clock)
+    monkeypatch.setattr("telethon.client.users.asyncio.sleep", sleep)
+    where, who = types.InputPeerChannel(1, 1), types.InputPeerUser(OTHER_ID, 1)
+    ban = functions.channels.EditBannedRequest(where, who, types.ChatBannedRights(until, view_messages=True))
+    with pytest.raises(kit.TooClose):
+        await TelegramClient(None, 1, "x")._call(Sender(), kit.timed(ban))
+    assert len(sent) == 1 and waited == timedelta(seconds=45)

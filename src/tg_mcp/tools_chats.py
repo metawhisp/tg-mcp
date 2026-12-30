@@ -16,7 +16,23 @@ from telethon.tl import types
 
 from .config import Access
 from .guard import Denied
-from .kit import DESTRUCTIVE, LOCAL, READ, WRITE, Chat, Kit, fit, new_id, only_group, parse_when, reply, steps
+from .kit import (
+    DESTRUCTIVE,
+    FOREVER,
+    LOCAL,
+    READ,
+    WRITE,
+    Chat,
+    Kit,
+    TooClose,
+    end_of,
+    fit,
+    new_id,
+    only_group,
+    parse_when,
+    reply,
+    steps,
+)
 from .rawcall import to_json
 from .serialize import display_name, iso, message_link, person_brief
 from .telegram import INVITE_LINK
@@ -26,8 +42,6 @@ FolderKind = Literal["contacts", "non_contacts", "groups", "channels", "bots"]
 FolderSkip = Literal["muted", "read", "archived"]
 # A ban or mute Telegram ends by itself lasts 30 seconds to 366 days; both sides with a margin.
 SHORTEST, LONGEST = timedelta(minutes=1), timedelta(days=365)
-CLOSEST = timedelta(seconds=40)  # when the request goes out, after a wait for other changes
-FOREVER = datetime(2038, 1, 1, tzinfo=UTC)  # what the apps set for "forever"
 MAX_FOLDER_NAME = 12
 STATS_POSTS = 100
 ALBUM = 10  # messages in one album, at most
@@ -259,6 +273,8 @@ def register(kit: Kit) -> None:
         is not shared with them. Whom the owner has in the contacts can show (they become a mutual
         contact, privacy rules open up), so a new one has to be in access.send_to."""
         person = await kit.person(user)
+        # The remembered one may have left the contacts since.
+        person = (await client(functions.users.GetUsersRequest([utils.get_input_user(person)])))[0]
 
         async def action(_: Any) -> dict[str, Any]:
             request = functions.contacts.AddContactRequest(
@@ -555,7 +571,8 @@ def register(kit: Kit) -> None:
             if action == "mute" and now and end_of(now) != end:
                 everybody = getattr(entity, "default_banned_rights", None)  # apps copy these into every restriction
                 here = {k for k, v in vars(now).items() if v is True and not getattr(everybody, k, None)}
-                others = sorted(here - {*WRITING})
+                # Who is muted already gets a new end; a ban on photos alone is a restriction of its own.
+                others = sorted(here - {*WRITING} if now.send_messages else here)
                 if others:
                     raise ValueError(
                         f"{name} has other restrictions too ({', '.join(others)}), "
@@ -577,11 +594,15 @@ def register(kit: Kit) -> None:
         async def run(entity: Any) -> dict[str, Any]:
             if isinstance(entity, types.Chat):
                 await kit.change(functions.messages.DeleteChatUserRequest(entity.id, utils.get_input_user(person)))
-            if end and end - datetime.now(UTC) < CLOSEST:
-                raise ValueError("until is too close by now: Telegram takes less than 30 seconds for forever")
             with steps() as done:
                 for rights in orders:
-                    await kit.change(functions.channels.EditBannedRequest(entity, target, rights))
+                    try:
+                        await kit.change(functions.channels.EditBannedRequest(entity, target, rights))
+                    except TooClose:
+                        if end:
+                            raise
+                        # Restrictions to be given back that end by themselves in a moment.
+                        await kit.change(functions.channels.EditBannedRequest(entity, target, FREE))
                     done.append("banned" if rights.view_messages else action)
             return {"user_id": person.id, "name": name, "done": action}
 
@@ -751,12 +772,6 @@ def register(kit: Kit) -> None:
             if key not in posts or (m.message and not posts[key].message):
                 posts[key] = m
         return list(posts.values())
-
-
-def end_of(rights: types.ChatBannedRights) -> datetime | None:
-    """When a member's restrictions end; None for never, which Telegram writes as 1970 or 2038."""
-    until = rights.until_date
-    return until if until and until.year > 1970 and until < FOREVER else None
 
 
 def writing(rights: types.ChatBannedRights, *, closed: bool, until: datetime | None) -> types.ChatBannedRights:
