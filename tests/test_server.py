@@ -19,6 +19,7 @@ from tg_mcp.store import Store
 from tg_mcp.telegram import ChatNotFound
 
 READ_TOOLS = {
+    "channel_radar",
     "message_details",
     "list_members",
     "chat_stats",

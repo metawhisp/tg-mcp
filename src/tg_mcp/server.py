@@ -20,7 +20,7 @@ from pydantic import Field
 from telethon import errors, functions, utils
 from telethon.tl import types
 
-from . import __version__, tools_account, tools_catalog, tools_chats, tools_media, tools_messages, video
+from . import __version__, tools_account, tools_catalog, tools_chats, tools_insight, tools_media, tools_messages, video
 from .config import Access
 from .digest import unread_digest as build_digest
 from .export import new_job, run_export
@@ -946,6 +946,6 @@ def build_server(app: App) -> MCPServer:
         details = {"message_ids": message_ids, "for_everyone": for_everyone}
         return reply(await kit.guarded("delete_message", chat, details, action, before=before))
 
-    for module in (tools_messages, tools_media, tools_chats, tools_account, tools_catalog):
+    for module in (tools_messages, tools_media, tools_chats, tools_account, tools_insight, tools_catalog):
         module.register(kit)
     return server

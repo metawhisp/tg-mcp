@@ -105,12 +105,12 @@ async def heartbeat(ctx: Context):
         await asyncio.gather(task, return_exceptions=True)
 
 
-def fit(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def fit(items: list[dict[str, Any]], room: int = MAX_ANSWER) -> list[dict[str, Any]]:
     """The leading items that together fit into one answer; at least one."""
     size = 0
     for n, item in enumerate(items):
         size += len(json.dumps(item, ensure_ascii=False, default=str))
-        if n and size > MAX_ANSWER:
+        if n and size > room:
             return items[:n]
     return items
 
