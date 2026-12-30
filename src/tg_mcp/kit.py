@@ -14,6 +14,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -26,7 +27,7 @@ from telethon.tl import types
 
 from .config import Access, Config
 from .export import ExportJob
-from .guard import AuditLog, Denied, SendList
+from .guard import AuditLog, Denied, SendList, inside, not_secret
 from .media import MediaError
 from .mentions import tag_reason
 from .serialize import chat_brief, display_name, has_login_codes, iso, message_dict
@@ -158,6 +159,7 @@ class Named:
     listed: bool
     tool: Tool | None
     off: str | None = None
+    module: str = ""
 
 
 class Kit:
@@ -201,8 +203,9 @@ class Kit:
                 tool = Tool.from_function(body, annotations=annotations)
                 if shown:
                     self.server.add_tool(body, annotations=annotations)
+            about = " ".join((fn.__doc__ or "").split())
             self.named[fn.__name__] = Named(
-                fn.__name__, " ".join((fn.__doc__ or "").split()), level, annotations, shown, tool, off or None
+                fn.__name__, about, level, annotations, shown, tool, off or None, fn.__module__
             )
             return fn
 
@@ -296,15 +299,20 @@ class Kit:
         before: Callable | None = None,
         created_groups: bool = False,
         secret: tuple[str, ...] = (),
+        unseen: bool | Callable = False,
     ) -> dict[str, Any]:
         """Resolve the chat, enforce the send list, run the action between two journal lines.
 
         ``before`` checks the target and returns what the first journal line should keep of it;
         ``created_groups`` also admits groups this server created; ``secret`` names result
-        fields that must not reach the journal.
+        fields that must not reach the journal; ``unseen`` is for what only the owner can see,
+        like a muted chat: the send list is about what other people see.
         """
         entity = await self.tg.resolve(chat)
-        chat_id = await self.check_target(tool, entity, details, created_groups=created_groups)
+        if unseen(entity) if callable(unseen) else unseen:
+            chat_id = utils.get_peer_id(entity)
+        else:
+            chat_id = await self.check_target(tool, entity, details, created_groups=created_groups)
         if before is not None:
             details = {**details, **await before(entity)}
         with self.app.audit.attempt(tool, chat_id=chat_id, **details) as attempt:
@@ -327,6 +335,28 @@ class Kit:
         if topic_of(msg, True) != topic_id:
             raise ValueError(f"message {reply_to} is in topic {topic_of(msg, True)}, not in {topic_id}")
         return reply_to
+
+    async def reply_header(self, entity: Any, reply_to: int | None, topic_id: int | None) -> Any:
+        """``reply_target`` as the object plain Telegram requests take."""
+        target = await self.reply_target(entity, reply_to, topic_id)
+        return types.InputReplyToMessage(reply_to_msg_id=target, top_msg_id=topic_id) if target else None
+
+    async def send_media(
+        self, entity: Any, media: Any, reply_to: int | None = None, topic_id: int | None = None, silent: bool = False
+    ) -> dict[str, Any]:
+        """Send something that is neither text nor a file: a poll, a place, a sticker."""
+        header = await self.reply_header(entity, reply_to, topic_id)
+        request = functions.messages.SendMediaRequest(
+            peer=entity, media=media, message="", reply_to=header, silent=silent or None
+        )
+        return sent(self.client._get_response_message(request, await self.client(request), entity))
+
+    def local_file(self, path: str) -> Path:
+        """A file the owner allows to be sent."""
+        resolved = not_secret(inside(Path(path), self.cfg.send_roots), self.cfg.home)
+        if not resolved.is_file():
+            raise ValueError(f"{path} is not a file")
+        return resolved
 
     async def own_messages(self, entity: Any, ids: list[int]) -> list[Any]:
         msgs = await self.client.get_messages(entity, ids=ids)

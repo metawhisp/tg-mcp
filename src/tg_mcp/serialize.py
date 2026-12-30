@@ -84,6 +84,58 @@ def chat_brief(entity: Any, me_id: int | None = None) -> dict[str, Any]:
     }
 
 
+def message_link(entity: Any, message_id: int, topic: int | None = None) -> str | None:
+    """The t.me link of a message; private chats and basic groups have none."""
+    if not isinstance(entity, types.Channel):
+        return None
+    names = usernames(entity)
+    base = names[0] if names else f"c/{entity.id}"
+    return f"https://t.me/{base}/{f'{topic}/' if topic else ''}{message_id}"
+
+
+def reaction_text(reaction: Any) -> str:
+    if isinstance(reaction, types.ReactionEmoji):
+        return reaction.emoticon
+    if isinstance(reaction, types.ReactionCustomEmoji):
+        return f"custom:{reaction.document_id}"
+    return "paid" if isinstance(reaction, types.ReactionPaid) else "none"
+
+
+def poll_brief(media: types.MessageMediaPoll) -> dict[str, Any]:
+    """A poll with numbered options: the numbers are what ``vote`` takes."""
+    poll, results = media.poll, media.results
+    votes = {r.option: r for r in results.results or []}
+    options = []
+    for n, answer in enumerate(poll.answers, 1):
+        option: dict[str, Any] = {"n": n, "text": answer.text.text}
+        voted = votes.get(answer.option)
+        if voted is not None:
+            option["voters"] = voted.voters or 0
+            option.update({k: True for k in ("chosen", "correct") if getattr(voted, k)})
+        options.append(option)
+    out: dict[str, Any] = {"question": poll.question.text, "options": options, "voters": results.total_voters or 0}
+    out.update({k: True for k in ("quiz", "multiple_choice", "closed") if getattr(poll, k)})
+    out["anonymous"] = not poll.public_voters
+    if results.solution:
+        out["explanation"] = results.solution
+    return out
+
+
+def buttons_of(message: Any) -> list[Any]:
+    """The buttons under a message, left to right, top to bottom."""
+    rows = getattr(getattr(message, "reply_markup", None), "rows", None) or []
+    return [button for row in rows for button in row.buttons]
+
+
+def button_brief(n: int, button: Any) -> dict[str, Any]:
+    kind = type(button.type).__name__.removeprefix("Inline").removeprefix("ButtonType")
+    out: dict[str, Any] = {"n": n, "text": button.text, "kind": "text" if kind == "Default" else kind.lower()}
+    for field in ("url", "user_id", "copy_text"):
+        if getattr(button.type, field, None):
+            out[field] = getattr(button.type, field)
+    return out
+
+
 def sender_brief(message: types.Message) -> dict[str, Any] | None:
     sender = getattr(message, "sender", None)
     sender_id = message.sender_id

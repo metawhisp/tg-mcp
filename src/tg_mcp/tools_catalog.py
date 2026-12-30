@@ -71,11 +71,11 @@ def register(kit: Kit) -> None:
         for points, name in index().rank(query):
             named = kit.named.get(name)
             if named:  # it checks and explains more than the plain method that fits as well
-                ranked.append((points + 0.15, name, named_card(named)))
+                ranked.append((points + 0.15, False, named_card(named)))
             else:
                 m = catalog.methods()[name]
-                ranked.append((points - (0.3 if m.closed else 0), name, raw_card(m)))
-        ranked.sort(key=lambda r: (-r[0], r[1]))
+                ranked.append((points, bool(m.closed), raw_card(m)))
+        ranked.sort(key=lambda r: (-r[0], r[1]))  # of equals, what can be called comes first
         out: dict[str, Any] = {"actions": [card for _, _, card in ranked[:limit]]}
         if not ranked:
             out["note"] = "nothing fits; try other words"

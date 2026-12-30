@@ -12,7 +12,6 @@ import logging
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -21,11 +20,11 @@ from pydantic import Field
 from telethon import errors, functions, utils
 from telethon.tl import types
 
-from . import __version__, tools_catalog
+from . import __version__, tools_account, tools_catalog, tools_chats, tools_media, tools_messages, video
 from .config import Access
 from .digest import unread_digest as build_digest
 from .export import new_job, run_export
-from .guard import inside, not_secret, safe_filename, unique_path
+from .guard import inside, safe_filename, unique_path
 from .kit import (
     DESTRUCTIVE,
     LOCAL,
@@ -659,8 +658,7 @@ def build_server(app: App) -> MCPServer:
             raise ValueError(f"text is {len(text)} characters; Telegram's limit is {MAX_TEXT}")
         entity = await tg.resolve(chat)
         chat_id = utils.get_peer_id(entity)
-        target = await kit.reply_target(entity, reply_to, topic_id)
-        reply_obj = types.InputReplyToMessage(reply_to_msg_id=target, top_msg_id=topic_id) if target else None
+        reply_obj = await kit.reply_header(entity, reply_to, topic_id)
         details = {"text": text, "reply_to": reply_to, "topic_id": topic_id}
         with app.audit.attempt("save_draft", chat_id=chat_id, **details) as attempt:
             request = functions.messages.SaveDraftRequest(peer=entity, message=text, reply_to=reply_obj)
@@ -702,16 +700,16 @@ def build_server(app: App) -> MCPServer:
         topic_id: TopicId = None,
     ) -> CallToolResult:
         """Send a local file from an allowed folder. Returns the new message_id."""
-        resolved = not_secret(inside(Path(path), cfg.send_roots), cfg.home)
-        if not resolved.is_file():
-            raise ValueError(f"{path} is not a file")
+        resolved = kit.local_file(path)
         if caption:
             check_text(caption, MAX_CAPTION)
 
         async def action(entity):
+            attributes, _ = await asyncio.to_thread(video.attributes_of, resolved)
             m = await app.client.send_file(
                 entity,
                 str(resolved),
+                attributes=attributes,
                 caption=caption or "",
                 reply_to=await kit.reply_target(entity, reply_to, topic_id),
                 silent=silent,
@@ -948,5 +946,6 @@ def build_server(app: App) -> MCPServer:
         details = {"message_ids": message_ids, "for_everyone": for_everyone}
         return reply(await kit.guarded("delete_message", chat, details, action, before=before))
 
-    tools_catalog.register(kit)
+    for module in (tools_messages, tools_media, tools_chats, tools_account, tools_catalog):
+        module.register(kit)
     return server

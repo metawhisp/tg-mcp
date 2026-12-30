@@ -336,7 +336,8 @@ class Index:
         self._seen = Counter(stem for in_name, in_about in self._entries.values() for stem in in_name | in_about)
 
     def rank(self, query: str) -> list[tuple[float, str]]:
-        """Entries that fit, the best first; 1.0 is every word of the query in the name."""
+        """Entries that fit, the best first; 1.0 is every word of the query in the name. Of equals,
+        the name with fewer other words: "delete account" is deleteAccount, not deleteBusinessChatLink."""
         words = _words(query)
         stems = list(dict.fromkeys(_stem(w) for w in words if w not in SMALL_WORDS)) or [_stem(w) for w in words]
         weights = {s: math.log(1 + len(self._entries) / (1 + self._seen[s])) for s in stems}
@@ -348,7 +349,7 @@ class Index:
             points = sum(weights[s] * self._match(s, in_name, in_about) for s in stems) / total
             if points > 0.2:
                 found.append((points, name))
-        return sorted(found, key=lambda f: (-f[0], f[1]))
+        return sorted(found, key=lambda f: (-f[0], len(self._entries[f[1]][0]), f[1]))
 
     @staticmethod
     def _match(stem: str, in_name: set[str], in_about: set[str]) -> float:

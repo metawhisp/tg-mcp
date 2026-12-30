@@ -42,7 +42,7 @@ DIALOGS_TTL_S = 300.0
 SELF_REFS = {"me", "self", "saved", "saved messages"}
 _LINK = r"(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/"
 _PRIVATE_LINK = re.compile(rf"{_LINK}c/(\d+)(?:[/?#].*)?$", re.IGNORECASE)
-_INVITE_LINK = re.compile(rf"{_LINK}(?:\+|joinchat/)([\w-]+)/?$", re.IGNORECASE)
+INVITE_LINK = re.compile(rf"{_LINK}(?:\+|joinchat/)([\w-]+)/?$", re.IGNORECASE)
 _PUBLIC_LINK = re.compile(rf"{_LINK}(?:s/)?(\w+)(?:[/?#].*)?$", re.IGNORECASE)
 
 
@@ -365,7 +365,7 @@ class Telegram:
         return entity if utils.get_peer_id(entity) == chat_id else None
 
     async def _by_link_or_username(self, raw: str) -> Any:
-        invite = _INVITE_LINK.match(raw)
+        invite = INVITE_LINK.match(raw)
         if invite:
             answer = await self.client(functions.messages.CheckChatInviteRequest(hash=invite.group(1)))
             if isinstance(answer, types.ChatInviteAlready):

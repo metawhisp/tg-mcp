@@ -19,6 +19,9 @@ from tg_mcp.store import Store
 from tg_mcp.telegram import ChatNotFound
 
 READ_TOOLS = {
+    "message_details",
+    "list_members",
+    "chat_stats",
     "get_me",
     "find_chat",
     "list_chats",
@@ -41,8 +44,9 @@ READ_TOOLS = {
     "read_action",
 }
 DRAFT_TOOLS = {"save_draft", "run_action"}
-SEND_TOOLS = {"send_message", "send_file", "react", "schedule_message"}
+SEND_TOOLS = {"send_message", "send_file", "react", "schedule_message", "forward_messages", "mark_read"}
 MANAGE_TOOLS = {"edit_message", "delete_message"}
+FULL_TOOLS = {"set_chat_state"}
 
 
 class FakeClient:
@@ -152,7 +156,7 @@ def journal(app):
         (Access.DRAFT, READ_TOOLS | DRAFT_TOOLS),
         (Access.SEND, READ_TOOLS | DRAFT_TOOLS | SEND_TOOLS),
         (Access.MANAGE, READ_TOOLS | DRAFT_TOOLS | SEND_TOOLS | MANAGE_TOOLS),
-        (Access.FULL, READ_TOOLS | DRAFT_TOOLS | SEND_TOOLS | MANAGE_TOOLS),
+        (Access.FULL, READ_TOOLS | DRAFT_TOOLS | SEND_TOOLS | MANAGE_TOOLS | FULL_TOOLS),
     ],
 )
 async def test_tools_registered_by_access_level(tmp_path, level, expected):
