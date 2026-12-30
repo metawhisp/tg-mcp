@@ -1,6 +1,6 @@
 [project]
 name = "tg-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "MCP server for your own Telegram account: reads chats, follows news across channels, queues your @-tags, writes only where you allow it."
 readme = "README.md"
 license = "MIT"
