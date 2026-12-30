@@ -61,7 +61,7 @@ def register(kit: Kit) -> None:
     add, client, tg = kit.add, kit.client, kit.tg
     kept: dict[int, tuple[float, datetime, list[radar.Post]]] = {}  # chat -> when, how far back, posts
 
-    async def recent(entity: Any, since: datetime, names: dict[str, int]) -> list[radar.Post]:
+    async def recent(entity: Any, since: datetime) -> list[radar.Post]:
         """The channel's last hundred posts, or more when the asked time needs it."""
         chat_id = utils.get_peer_id(entity)
         at, back_to, posts = kept.get(chat_id, (0.0, since, []))
@@ -73,7 +73,7 @@ def register(kit: Kit) -> None:
             messages.extend(page)
             if len(page) < PAGE or page[-1].date < since:
                 break
-        posts = radar.to_posts(chat_id, messages, names)
+        posts = radar.to_posts(chat_id, messages)
         kept[chat_id] = time.monotonic(), since, posts
         return posts
 
@@ -81,13 +81,14 @@ def register(kit: Kit) -> None:
         """Posts of all the channels, and the channels that could not be read."""
         for chat_id in [c for c, (at, _, _) in kept.items() if time.monotonic() - at >= KEEP_S]:
             del kept[chat_id]
-        names = {name.lower(): utils.get_peer_id(e) for e in entities for name in usernames(e)}
         posts: list[radar.Post] = []
 
         async def read(entity: Any) -> None:
-            posts.extend(await recent(entity, since, names))
+            posts.extend(await recent(entity, since))
 
-        return posts, await each_chat(entities, read)
+        missed = await each_chat(entities, read)
+        names = {name.lower(): utils.get_peer_id(e) for e in entities for name in usernames(e)}
+        return [radar.named(p, names) for p in posts], missed
 
     @add(READ)
     async def channel_radar(

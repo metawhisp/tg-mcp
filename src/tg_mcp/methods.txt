@@ -129,8 +129,8 @@ full   toggleUsername  Turn one of your usernames on or off
 full   toggleWebBrowserSettingsException  Site exception of the built-in browser
 login  unregisterDevice  Remove a device from push notifications
 full   updateBirthday  Set your birthday
-full   updateBusinessAwayMessage  Automatic away message of a business account
-full   updateBusinessGreetingMessage  Automatic greeting message of a business account
+blind   updateBusinessAwayMessage  Automatic away message of a business account
+blind   updateBusinessGreetingMessage  Automatic greeting message of a business account
 full   updateBusinessIntro  Start page of an empty chat with your business account
 full   updateBusinessLocation  Address of your business
 full   updateBusinessWorkHours  Opening hours of your business
@@ -460,7 +460,7 @@ read   getEmojiProfilePhotoGroups  Emoji groups for profile photos
 read   getEmojiStatusGroups  Emoji groups for statuses
 read   getEmojiStickerGroups  Emoji groups for stickers
 read   getEmojiStickers  Custom emoji sets you have installed
-read   getEmojiURL  Page for suggesting emoji words
+login  getEmojiURL  Link that signs in to the website for suggesting emoji words
 read   getExportedChatInvite  Details of an invite link
 read   getExportedChatInvites  Invite links of an admin
 read   getExtendedMedia  Whether paid media was unlocked

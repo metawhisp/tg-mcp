@@ -22,10 +22,12 @@ from typing import Any
 
 import telethon.tl.functions
 import telethon.tl.types
+from telethon.tl.alltlobjects import LAYER
 from telethon.tl.tlobject import TLObject, TLRequest
 
 from .config import Access
 
+CHECKED_LAYER = 233  # of the Telegram API: methods.txt and the closed fields were checked against it
 LEVELS = {
     "read": Access.READ,
     "draft": Access.DRAFT,
@@ -240,12 +242,15 @@ def read_table() -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
 @functools.lru_cache(maxsize=1)
 def methods() -> dict[str, Method]:
     listed, sections = read_table()
+    checked = LAYER == CHECKED_LAYER
     out = {}
     for name, cls in installed().items():
         section = name.partition(".")[0]
         rule, about = listed.get(name) or (sections.get(section, "new"), "")
         if section in sections:
             rule = sections[section]
+        if not checked and rule in LEVELS and rule != "read":
+            rule = "new"  # it may have fields nobody has looked at, such as one that pays
         out[name] = Method(name, rule, about, cls)
     return out
 

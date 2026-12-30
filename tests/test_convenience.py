@@ -677,7 +677,7 @@ async def test_editing_a_group_keeps_the_old_words_in_the_journal(with_tools):
     await call(app, "edit_chat", chat=FORUM_ID, about="", slow_mode=30, members_can_write=False)
     kinds = [type(r).__name__ for r in changing(tg.client)]
     assert kinds == ["EditChatAboutRequest", "ToggleSlowModeRequest", "EditChatDefaultBannedRightsRequest"]
-    assert journal(app)[-1]["was"] == {"title": "Forum", "about": "old"}
+    assert journal(app)[-1]["was"] == {"title": "Forum", "about": "old", "members_could_not": None}
     with pytest.raises(ToolError, match="is not a group"):
         await call(app, "edit_chat", chat="@news", slow_mode=30)
 
@@ -766,3 +766,48 @@ async def test_devices_without_keys(with_tools):
     out = await call(app, "list_devices")
     assert out["devices"][0]["this_server"] is True and out["devices"][0]["device"] == "Phone"
     assert "192.0.2.1" not in json.dumps(out) and str(0x123456) not in json.dumps(out)
+
+
+async def test_a_story_is_seen_by_its_audience_so_the_send_list_must_cover_it(with_tools):
+    app, tg = with_tools(send_to=("me", str(OTHER_ID)))
+    picture = str(app.cfg.download_dir / "a.jpg")
+    for audience in ("everyone", "contacts", "close_friends"):
+        with pytest.raises(ToolError, match=r"send_to = \[\"\*\"\]"):
+            await call(app, "post_story", path=picture, audience=audience)
+    tg.by_ref["@stranger"] = make_user(4000)
+    with pytest.raises(ToolError, match="4000 is not in"):
+        await call(app, "post_story", path=picture, audience="only", only_for=["@friend", "@stranger"])
+    assert changing(tg.client) == []
+    assert (await call(app, "post_story", path=picture, audience="only", only_for=["@friend"]))["story_id"] == 4
+
+
+async def test_an_end_telegram_would_take_for_forever_is_refused(with_tools):
+    app, tg = with_tools()
+    for until in ("2020-01-01T00:00:00+00:00", "2030-01-01T00:00:00+00:00"):
+        with pytest.raises(ToolError, match="forever"):
+            await call(app, "restrict_member", chat=FORUM_ID, user="@friend", action="mute", until=until)
+    with pytest.raises(ToolError, match="past"):
+        await call(app, "set_chat_state", chat="@friend", muted=True, mute_until="2020-01-01T00:00:00+00:00")
+    with pytest.raises(ToolError, match="muted=true"):
+        await call(app, "set_chat_state", chat="@friend", archived=True, mute_until="2099-01-01T00:00:00+00:00")
+    assert changing(tg.client) == []
+
+
+async def test_a_basic_group_says_that_there_are_more_members(with_tools):
+    app, tg = with_tools()
+    crowd = [types.ChatParticipant(3000 + n, 1, NOW) for n in range(5)]
+    full = SimpleNamespace(
+        full_chat=SimpleNamespace(participants=types.ChatParticipants(55, crowd, 1)),
+        users=[make_user(3000 + n) for n in range(5)],
+    )
+    tg.client.answers[functions.messages.GetFullChatRequest] = full
+    out = await call(app, "list_members", chat=BASIC_ID, limit=2, offset=2)
+    assert [m["id"] for m in out["members"]] == [3002, 3003] and (out["total"], out["next_offset"]) == (5, 4)
+    assert "next_offset" not in await call(app, "list_members", chat=BASIC_ID, limit=2, offset=4)
+
+
+async def test_the_journal_keeps_what_members_could_do_before(with_tools, monkeypatch):
+    app, _ = with_tools()
+    monkeypatch.setattr(FORUM, "default_banned_rights", types.ChatBannedRights(until_date=None, send_polls=True))
+    await call(app, "edit_chat", chat=FORUM_ID, members_can_write=False)
+    assert journal(app)[-1]["was"]["members_could_not"]["send_polls"] is True

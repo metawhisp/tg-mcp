@@ -444,3 +444,46 @@ def test_the_longest_question_fits_into_one_message():
     shown, _ = card("ы" * approve.MAX_SHOWN, longest, quote="ы" * 5000).show()
     assert len(add_surrogate(shown)) <= 4096
     assert timedelta(seconds=10) < tools_voice.REMINDER_LEAD
+
+
+@pytest.mark.parametrize("said", ["отправь", "Отправляй!", "давай", "send"])
+def test_other_plain_ways_to_say_yes(said):
+    assert approve.verdict(said) == "yes"
+
+
+async def test_a_text_telegram_changed_on_the_way_is_not_sent(asks):
+    """The owner must see exactly what goes out; if Telegram cleaned the text, they did not."""
+    _, phone, server = asks(says("да"))
+    whole = phone.send_message
+
+    async def cleaned(entity, text, **kw):
+        return await whole(entity, text.replace("ё", "е"), **kw)
+
+    phone.send_message = cleaned
+    with pytest.raises(ToolError, match="shows the text differently"):
+        await ask(server, "ещё раз привет")
+    assert phone.out == [] and phone.edits[-1].startswith("🚫")
+
+
+async def test_the_text_is_cleaned_the_way_telegram_does_it_before_the_owner_sees_it(asks):
+    """Seen live: a tab, a control character or a right-to-left override comes back as a space."""
+    _, phone, server = asks(says("да"))
+    await ask(server, "раз\tдва\u202eтри\r\nновая\u2028строка\u200b ")
+    ((_, text, _),) = phone.out
+    assert text == "раз два три\nновая\nстрока\u200b" and text in phone.saved[100].message
+
+
+async def test_no_yes_counts_after_the_time_the_owner_was_told(asks, monkeypatch):
+    waits = []
+    _, _, server = asks()
+    fast = approve.watch
+
+    async def noted(queue, fetch, fits, timeout, poll=approve.POLL_S):
+        waits.append(timeout)
+        if len(waits) == 1:
+            monkeypatch.setattr(tools_voice, "now", lambda: datetime.now(UTC) + timedelta(seconds=40))
+        return await fast(queue, fetch, fits, timeout, poll)
+
+    monkeypatch.setattr(approve, "watch", noted)
+    await ask(server)
+    assert 30 < waits[1] < 40, "the question came 25 s later than planned; 60 s were promised from the plan"

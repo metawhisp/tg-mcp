@@ -1439,7 +1439,7 @@ wheels = [
 
 [[package]]
 name = "tg-mcp"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "mcp" },
@@ -1472,7 +1472,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.11" },
     { name = "qrcode", specifier = ">=8.2" },
     { name = "starlette", specifier = ">=0.40" },
-    { name = "telethon", specifier = ">=1.46,<2" },
+    { name = "telethon", specifier = ">=1.46,<1.47" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 provides-extras = ["voice"]

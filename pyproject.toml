@@ -1,7 +1,7 @@
 [project]
 name = "tg-mcp"
-version = "0.1.0"
-description = "MCP server for your own Telegram account: reads chats, queues your @-tags, waits for replies, writes only where you allow it."
+version = "0.2.0"
+description = "MCP server for your own Telegram account: reads chats, follows news across channels, queues your @-tags, writes only where you allow it."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "mcp>=2.3,<3",
-    "telethon>=1.46,<2",
+    "telethon>=1.46,<1.47",
     "pillow>=11",
     "pydantic>=2.11",
     "qrcode>=8.2",

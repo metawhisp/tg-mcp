@@ -6,6 +6,7 @@ import base64
 import inspect
 import json
 import re
+from pathlib import Path
 
 import pytest
 from conftest import OTHER_ID, OWNER_ID, make_message
@@ -61,6 +62,25 @@ def test_a_method_telegram_adds_later_is_closed_until_somebody_looked(monkeypatc
         assert catalog.methods()["messages.sendMessage"].closed is None
     finally:
         catalog.methods.cache_clear()
+
+
+def test_a_newer_telegram_layer_closes_what_changes_something(monkeypatch):
+    """Methods that are known can get new fields, such as one that pays."""
+    assert catalog.LAYER == catalog.CHECKED_LAYER, "look at the new methods and fields first"
+    monkeypatch.setattr(catalog, "LAYER", catalog.CHECKED_LAYER + 1)
+    catalog.methods.cache_clear()
+    try:
+        assert catalog.method("messages.sendMessage").closed and not catalog.method("messages.getHistory").closed
+    finally:
+        catalog.methods.cache_clear()
+
+
+def test_the_readme_counts_the_methods_right():
+    """And the numbers in it stay true."""
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    known = catalog.methods()
+    assert f"Of the {len(known)} methods" in readme
+    assert f"{sum(not m.closed for m in known.values())} can be called" in readme
 
 
 def test_all_that_touches_money_or_the_login_is_closed():
@@ -480,3 +500,36 @@ async def test_show_all_lists_every_allowed_method_as_a_tool(tmp_path):
 
 def test_base64_round_trip():
     assert base64.b64decode(rawcall.to_json(b"\x00\xff", 1)) == b"\x00\xff"
+
+
+async def test_no_answer_carries_what_signs_in_or_is_worth_money(tmp_path):
+    """Telegram's settings hold a token that opens its websites as the owner."""
+    assert catalog.method("messages.getEmojiURL").closed, "it gives a link that signs in"
+    server, tg, _ = full(tmp_path)
+    app_config = types.help.AppConfig(
+        1,
+        types.JsonObject(
+            [
+                types.JsonObjectValue("autologin_token", types.JsonString("SECRET")),
+                types.JsonObjectValue("limit", types.JsonNumber(5)),
+            ]
+        ),
+    )
+    tg.client.answers[functions.help.GetAppConfigRequest] = app_config
+    out = json.dumps(await run(server, "help.getAppConfig", tool="read_action"))
+    assert "SECRET" not in out and "limit" in out
+    won = types.payments.GiveawayInfoResults(1, 2, 3, winner=True, gift_code_slug="SECRET")
+    assert "SECRET" not in json.dumps(rawcall.to_json(won, OWNER_ID)) and won.gift_code_slug
+    config = types.Config.__new__(types.Config)
+    for name in rawcall.fields_with_everything(types.Config):
+        setattr(config, name, None)
+    config.autologin_token, config.chat_size_max = "SECRET", 200
+    assert rawcall.to_json(config, OWNER_ID) == {"_": "Config", "chat_size_max": 200}
+
+
+async def test_automatic_messages_reach_whoever_writes_so_no_list_covers_them(tmp_path):
+    server, tg, _ = full(tmp_path, send_to=("me",))
+    for name in ("account.updateBusinessAwayMessage", "account.updateBusinessGreetingMessage"):
+        with pytest.raises(ToolError, match="send_to"):
+            await run(server, name)
+    assert tg.client.requests == []

@@ -27,14 +27,20 @@ REMINDER_LEAD = timedelta(seconds=15)  # sooner than about ten seconds Telegram 
 DELIVERY_S = 75.0  # for the reminder to arrive
 
 
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
 def register(kit: Kit) -> None:
     add, client, tg, audit = kit.add, kit.client, kit.tg, kit.app.audit
     kept: dict[int, tuple[float, int, list[str]]] = {}  # chat -> when, how many asked for, texts
 
     async def own_texts(entity: Any, count: int) -> list[str]:
         chat_id = utils.get_peer_id(entity)
-        at, asked, texts = kept.get(chat_id, (0.0, 0, []))
-        if asked >= count and time.monotonic() - at < KEEP_S:
+        for old in [c for c, (at, _, _) in kept.items() if time.monotonic() - at >= KEEP_S]:
+            del kept[old]
+        _, asked, texts = kept.get(chat_id, (0.0, 0, []))
+        if asked >= count:
             return texts[:count]
         texts = []
         async for m in messages_by_owner(client, entity, kit.me_id, limit=MAX_SCAN):
@@ -96,7 +102,7 @@ def register(kit: Kit) -> None:
         Messages as a reminder and sends the message only when the owner answers it with «да» / yes.
         «Нет» / no, silence or any other answer sends nothing; another answer comes back as
         ``comment``: change the text accordingly and ask again. One question at a time."""
-        text = text.replace("\r\n", "\n").strip()
+        text = approve.as_sent(text)
         check_text(text, approve.MAX_SHOWN)
         entity = await tg.resolve(chat)
         chat_id = utils.get_peer_id(entity)
@@ -109,14 +115,14 @@ def register(kit: Kit) -> None:
         quote = None
         if reply_to is not None:
             quote = (await kit.message_of(chat, reply_to))[1].message or "…"
-        until = datetime.now().astimezone() + REMINDER_LEAD + timedelta(seconds=timeout)
+        until = now().astimezone() + REMINDER_LEAD + timedelta(seconds=timeout)
         card = approve.Card(f"{secrets.randbelow(9000) + 1000}", entity, text, until, quote)
 
         queue = tg.subscribe(kit.me_id)
         try:
             with kit.app.question.asking():
                 async with heartbeat(ctx):
-                    answer = await ask(card, chat_id, queue, timeout)
+                    answer = await ask(card, chat_id, queue)
                     if answer["outcome"] != "yes":
                         return reply({"chat_id": chat_id, "sent": False, **answer})
                     question = answer["question_id"]
@@ -135,7 +141,7 @@ def register(kit: Kit) -> None:
         finally:
             tg.unsubscribe(kit.me_id, queue)
 
-    async def ask(card: approve.Card, chat_id: int, queue: asyncio.Queue, timeout: float) -> dict[str, Any]:
+    async def ask(card: approve.Card, chat_id: int, queue: asyncio.Queue) -> dict[str, Any]:
         """Put the question into Saved Messages and wait for what the owner says to it."""
 
         async def latest(after: int = 0) -> list[Any]:
@@ -143,32 +149,39 @@ def register(kit: Kit) -> None:
 
         shown, marks = card.show()
         scheduled = question = None
+        stopped = "stopped"
         with audit.attempt("send_after_yes", chat_id=kit.me_id, to=chat_id, text=card.text) as attempt:
             try:
                 # The owner's own messages make no sound on their phone. A reminder does.
-                at = datetime.now(UTC) + REMINDER_LEAD
+                at = now() + REMINDER_LEAD
                 put = await client.send_message(
                     tg.me, shown, formatting_entities=marks, parse_mode=None, link_preview=False, schedule=at
                 )
                 scheduled = getattr(put, "id", None)
-                question = await approve.watch(queue, latest, card.is_shown_in, DELIVERY_S, poll=5)
+                question = await approve.watch(queue, latest, card.is_asked_in, DELIVERY_S, poll=5)
                 if question is None:
                     raise ValueError("Telegram did not deliver the question to Saved Messages; nothing was sent")
                 scheduled = None
+                if question.message != shown:
+                    stopped = "garbled"
+                    raise ValueError(
+                        "Telegram shows the text differently from what would be sent (unusual characters?); "
+                        "nothing was sent. Simplify the text and ask again"
+                    )
                 answer = await approve.watch(
                     queue,
                     lambda: latest(question.id),
                     lambda m: approve.is_answer(m, question.id, kit.me_id),
-                    timeout,
+                    (card.until - now()).total_seconds(),
                 )
                 outcome = approve.verdict(answer.message or "") if answer else "timeout"
                 if outcome == "yes":
-                    now = await client.get_messages(tg.me, ids=question.id)
-                    if now is None or now.message != question.message:
+                    current = await client.get_messages(tg.me, ids=question.id)
+                    if current is None or current.message != shown:
                         outcome = "changed"  # what they said yes to is not what would be sent
             except BaseException:
                 if question is not None:
-                    await asyncio.shield(set_card(card, question.id, "stopped"))
+                    await asyncio.shield(set_card(card, question.id, stopped))
                 await asyncio.shield(recall(scheduled))
                 raise
             out = {"outcome": outcome, "question_id": question.id}

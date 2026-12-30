@@ -35,7 +35,8 @@ CONFIG_TEMPLATE = """\
 [access]
 # read   - reading tools only (default)
 # draft  - + save_draft (writes into the Telegram input field, sends nothing)
-# send   - + send_message, send_file, react, schedule_message
+# send   - + send_message, send_file, react, schedule_message, forward_messages, mark_read, polls,
+#          stickers, albums, pins, bot buttons
 # manage - + edit_message, delete_message (own messages only)
 # full   - + everything else an account can do: moderation, profile, contacts, folders,
 #          privacy, stories, joining and leaving. Money, the password, the phone number,
@@ -44,6 +45,8 @@ level = "read"
 # Chats the tools may write to: "me" (Saved Messages), a numeric chat id,
 # "@username", or "*" for any chat. Empty list = nowhere. A @username is looked up once
 # and then keeps meaning that account, even if somebody else takes the name later.
+# What only you see (folders, muting, contacts) and your profile need only the level.
+# send_after_yes may write elsewhere: one message, after you answer "yes" in Saved Messages.
 send_to = ["me"]
 # true = + create_group, add_members, set_admin, create_invite_link (needs level "send"
 # or higher). They work on groups in send_to and on groups this server created.

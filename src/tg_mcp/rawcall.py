@@ -362,6 +362,8 @@ def answer(method: Method, result: Any, me_id: int) -> dict[str, Any]:
 
 
 _DROP = frozenset({"stripped_thumb", "thumbs", "video_thumbs", "sizes", "video_sizes"})
+# A token that opens Telegram's websites as the owner, and the code of a gift they have won.
+_SECRET = frozenset({"autologin_token", "gift_code_slug"})
 _PEOPLE_AND_CHATS = (types.User, types.Chat, types.Channel, types.ChatForbidden, types.ChannelForbidden)
 _PEERS = (types.PeerUser, types.PeerChat, types.PeerChannel)
 _CHANNEL_NUMBERS = frozenset({"channel_id", "linked_chat_id", "personal_channel_id", "linked_monoforum_id"})
@@ -381,7 +383,7 @@ def to_json(value: Any, me_id: int) -> Any:
     if isinstance(value, bytes):
         return base64.b64encode(value).decode()
     if isinstance(value, list | tuple):
-        return [to_json(v, me_id) for v in value]
+        return [to_json(v, me_id) for v in value if not (isinstance(v, types.JsonObjectValue) and v.key in _SECRET)]
     if isinstance(value, dict):
         return {k: to_json(v, me_id) for k, v in value.items()}
     if not isinstance(value, TLObject):
@@ -403,7 +405,7 @@ def _object_json(value: TLObject, name: str, me_id: int) -> dict[str, Any]:
     chat = isinstance(value, _PEOPLE_AND_CHATS)
     for field in fields_with_everything(type(value)):
         v = getattr(value, field, None)
-        if v is None or v is False or v == [] or field in _DROP:
+        if v is None or v is False or v == [] or field in _DROP or field in _SECRET:
             continue
         if chat and field in ("access_hash", "photo"):
             continue

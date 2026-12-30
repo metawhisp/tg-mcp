@@ -4,7 +4,7 @@ invitations, topics, statistics."""
 from __future__ import annotations
 
 import statistics
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from mcp.types import CallToolResult
@@ -22,6 +22,8 @@ from .telegram import INVITE_LINK
 User = Annotated[str | int, Field(description='"@username" or numeric user id')]
 FolderKind = Literal["contacts", "non_contacts", "groups", "channels", "bots"]
 FolderSkip = Literal["muted", "read", "archived"]
+# A ban or mute Telegram ends by itself lasts 30 seconds to 366 days; both sides with a margin.
+SHORTEST, LONGEST = timedelta(minutes=1), timedelta(days=365)
 FOREVER = datetime(2038, 1, 1, tzinfo=UTC)  # what the apps set for "forever"
 MAX_FOLDER_NAME = 12
 STATS_POSTS = 100
@@ -48,7 +50,11 @@ def register(kit: Kit) -> None:
         wanted = {k: v for k, v in wanted.items() if v is not None}
         if not wanted:
             raise ValueError("nothing to change; give muted, archived, pinned or marked_unread")
+        if mute_until and not muted:
+            raise ValueError("mute_until goes with muted=true")
         until = parse_when(mute_until, "mute_until", need_zone=True) if mute_until else FOREVER
+        if until <= datetime.now(UTC):
+            raise ValueError("mute_until is in the past")
 
         async def action(entity: Any) -> dict[str, Any]:
             peer = types.InputDialogPeer(utils.get_input_peer(entity))
@@ -186,7 +192,7 @@ def register(kit: Kit) -> None:
 
         async def action(_: Any) -> dict[str, Any]:
             request = functions.contacts.AddContactRequest(
-                utils.get_input_user(person), first_name=first_name, last_name=last_name, phone=""
+                utils.get_input_user(person), first_name=first_name, last_name=last_name, phone=person.phone or ""
             )
             await client(request)
             return {"name": f"{first_name} {last_name}".strip()}
@@ -363,7 +369,8 @@ def register(kit: Kit) -> None:
         In a channel Telegram shows them only to admins."""
         entity = await tg.resolve(chat)
         if isinstance(entity, types.Chat):
-            return reply({"chat": kit.brief(entity), **await basic_members(entity, query, role, limit, offset)})
+            everybody = await basic_members(entity, query, role)
+            return members_page(entity, everybody[offset : offset + limit], len(everybody), offset)
         if not isinstance(entity, types.Channel):
             raise ValueError("a private chat has no member list")
         wanted = {
@@ -379,14 +386,16 @@ def register(kit: Kit) -> None:
         except errors.ChatAdminRequiredError:
             raise ValueError("only admins of this chat can see its members") from None
         known = {utils.get_peer_id(e): e for e in (*found.users, *found.chats)}
-        members = [member_brief(p, known) for p in found.participants]
+        return members_page(entity, [member_brief(p, known) for p in found.participants], found.count, offset)
+
+    def members_page(entity: Any, members: list[dict[str, Any]], total: int, offset: int) -> CallToolResult:
         shown = fit(members)
-        out = {"chat": kit.brief(entity), "members": shown, "total": found.count}
-        if shown and offset + len(shown) < found.count:
+        out = {"chat": kit.brief(entity), "members": shown, "total": total}
+        if shown and offset + len(shown) < total:
             out["next_offset"] = offset + len(shown)
         return reply(out)
 
-    async def basic_members(entity: Any, query: str, role: str, limit: int, offset: int) -> dict[str, Any]:
+    async def basic_members(entity: Any, query: str, role: str) -> list[dict[str, Any]]:
         full = await client(functions.messages.GetFullChatRequest(entity.id))
         known = {u.id: u for u in full.users}
         listed = getattr(full.full_chat.participants, "participants", [])
@@ -398,8 +407,7 @@ def register(kit: Kit) -> None:
         elif role == "bots":
             members = [m for m in members if getattr(known.get(m["id"]), "bot", False)]
         q = query.casefold().lstrip("@")
-        members = [m for m in members if q in f"{m.get('name')} {m.get('username')}".casefold()]
-        return {"members": members[offset : offset + limit], "total": len(members)}
+        return [m for m in members if q in f"{m.get('name')} {m.get('username')}".casefold()]
 
     def member_brief(p: Any, known: dict[int, Any]) -> dict[str, Any]:
         peer = getattr(p, "peer", None)
@@ -433,6 +441,8 @@ def register(kit: Kit) -> None:
         if until and action not in ("mute", "ban"):
             raise ValueError("until goes only with mute and ban")
         end = parse_when(until, "until", need_zone=True) if until else None
+        if end and not SHORTEST <= end - datetime.now(UTC) <= LONGEST:
+            raise ValueError("until must be 1 minute to 365 days ahead: Telegram takes anything else for forever")
         gone = types.ChatBannedRights(until_date=end, view_messages=True)
         silent = types.ChatBannedRights(until_date=end, send_messages=True, send_media=True, send_plain=True)
         steps = {"mute": [silent], "unmute": [NOBODY], "ban": [gone], "unban": [NOBODY], "kick": [gone, NOBODY]}[action]
@@ -525,7 +535,10 @@ def register(kit: Kit) -> None:
                 only_group(entity)
             if slow_mode is not None and isinstance(entity, types.Chat):
                 raise ValueError("a basic group has no slow mode")
-            return {"was": {"title": entity.title, "about": full.about}}
+            was: dict[str, Any] = {"title": entity.title, "about": full.about}
+            if members_can_write is not None:
+                was["members_could_not"] = to_json(entity.default_banned_rights, kit.me_id)
+            return {"was": was}
 
         async def action(entity: Any) -> dict[str, Any]:
             basic = isinstance(entity, types.Chat)

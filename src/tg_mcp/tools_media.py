@@ -16,7 +16,7 @@ from telethon.tl import types
 
 from . import video
 from .config import Access
-from .guard import private_dir
+from .guard import Denied, private_dir
 from .kit import (
     DESTRUCTIVE,
     MAX_CAPTION,
@@ -282,11 +282,13 @@ def register(kit: Kit) -> None:
         keep_on_profile: bool = False,
         chat: Annotated[str | int, Field(description="me, or a channel the owner may post stories to")] = "me",
     ) -> CallToolResult:
-        """Post a story."""
+        """Post a story. The owner's own story is seen by many at once, so "everyone", "contacts" and
+        "close_friends" need access.send_to = ["*"]; with "only" each person has to be on that list."""
         if (audience == "only") != bool(only_for):
             raise ValueError('only_for goes with audience="only", and that needs it')
         file = kit.local_file(path)
-        people = [utils.get_input_user(user) for user in await kit.people(list(only_for))]
+        users = await kit.people(list(only_for))
+        people = [utils.get_input_user(user) for user in users]
         rule = {
             "everyone": types.InputPrivacyValueAllowAll(),
             "contacts": types.InputPrivacyValueAllowContacts(),
@@ -315,8 +317,14 @@ def register(kit: Kit) -> None:
             return {"story_id": ids[0] if ids else None, "audience": audience, "hours": hours}
 
         details = {"path": str(file), "caption": caption, "audience": audience, "only_for": [p.user_id for p in people]}
-        async with heartbeat(ctx):
-            return reply(await kit.guarded("post_story", chat, details, action))
+        own = utils.get_peer_id(await kit.tg.resolve(chat)) == kit.me_id
+        if own and audience != "only" and not kit.app.send_list.any:
+            raise Denied(f'a story for {audience} reaches people outside the list; that needs access.send_to = ["*"]')
+        if own:
+            for user in users:
+                await kit.check_target("post_story", user, details)
+        async with heartbeat(ctx):  # the owner's own story is checked by its audience, a channel's by the channel
+            return reply(await kit.guarded("post_story", chat, details, action, unseen=own))
 
     @add(DESTRUCTIVE, Access.FULL, listed=False)
     async def delete_story(

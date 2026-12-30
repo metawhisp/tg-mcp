@@ -26,7 +26,7 @@ log = logging.getLogger("tg_mcp.approve")
 
 MAX_SHOWN = 3500  # characters; the rest of Telegram's 4096 is for the question around the text
 POLL_S = 20.0  # how often the chat itself is read in case a live update got lost
-YES = frozenset({"да", "ок", "yes", "ok", "+", "👍"})
+YES = frozenset({"да", "ок", "давай", "отправь", "отправляй", "yes", "ok", "send", "+", "👍"})
 NO = frozenset({"нет", "не надо", "отмена", "no", "cancel", "-", "👎"})
 
 RU = {
@@ -41,6 +41,7 @@ RU = {
     "comment": "✍️ Не отправлено: замечание передано ассистенту",
     "timeout": "⌛ Не отправлено: время вышло",
     "changed": "🚫 Не отправлено: этот вопрос был изменён",
+    "garbled": "🚫 Не отправлено: здесь показан не тот текст, который был бы отправлен",
     "stopped": "🚫 Не отправлено: ассистент прервал ожидание",
     "failed": "⚠️ Сбой при отправке: проверь чат",
     "bot": "бот",
@@ -59,12 +60,20 @@ EN = {
     "comment": "✍️ Not sent: your comment went to the assistant",
     "timeout": "⌛ Not sent: no answer in time",
     "changed": "🚫 Not sent: this question was edited",
+    "garbled": "🚫 Not sent: the text shown here is not the one that would be sent",
     "stopped": "🚫 Not sent: the assistant stopped waiting",
     "failed": "⚠️ Sending failed: check the chat",
     "bot": "bot",
     "group": "group",
     "channel": "channel",
 }
+
+
+def as_sent(text: str) -> str:
+    """The text the way Telegram keeps it: tabs, control characters and the marks that turn text
+    around become spaces. Done before the question, so that the owner sees what will go out."""
+    text = re.sub("\r\n?|[\u2028\u2029]", "\n", text)
+    return re.sub("[\x00-\x09\x0b-\x1f\x7f\u202a-\u202e]", " ", text).strip()
 
 
 def tidy(text: str, limit: int) -> str:
@@ -113,10 +122,9 @@ class Card:
         frame = types.MessageEntityBlockquote(offset=len(helpers.add_surrogate(before)), length=length)
         return before + self.text + after, [frame]
 
-    def is_shown_in(self, message: Any) -> bool:
-        """Whether a message in Saved Messages is this question, with the text intact."""
-        first = (message.message or "").split("\n", 1)[0]
-        return first == self.words["ask"].format(code=self.code) and self.text in message.message
+    def is_asked_in(self, message: Any) -> bool:
+        """Whether a message in Saved Messages is this question; its first line has the code."""
+        return (message.message or "").split("\n", 1)[0] == self.words["ask"].format(code=self.code)
 
 
 def is_answer(message: Any, question_id: int, owner_id: int) -> bool:

@@ -22,7 +22,7 @@ import re
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -112,9 +112,8 @@ def canonical(url: str) -> str | None:
     return f"{host}{path}{f'?{query}' if query else ''}"
 
 
-def links_of(message: Any, names: dict[str, int]) -> tuple[frozenset[str], bool]:
-    """External pages and other channels' posts a message points to, and whether it is an advert.
-    ``names`` maps usernames to chat ids, so a link to a post is the same thing as its repost."""
+def links_of(message: Any) -> tuple[frozenset[str], bool]:
+    """External pages and other channels' posts a message points to, and whether it is an advert."""
     text = message.message or ""
     raw = []
     for entity, inner in entities_of(message, text):
@@ -133,12 +132,23 @@ def links_of(message: Any, names: dict[str, int]) -> tuple[frozenset[str], bool]
         post = TG_POST.match(address)
         if post:
             private, name, message_id = post.groups()
-            chat_id = utils.get_peer_id(types.PeerChannel(int(private))) if private else names.get(name.lower())
-            found.add(f"{chat_id}/{message_id}" if chat_id else address.lower())
+            chat = utils.get_peer_id(types.PeerChannel(int(private))) if private else f"@{name.lower()}"
+            found.add(f"{chat}/{message_id}")
         elif not re.match(r"^(t|telegram)\.(me|dog)(/|$)", address):  # a channel or a bot is not a page
             found.add(address)
     advert = bool(ADVERT.search(text)) or any("erid=" in url.lower() for url in raw)
     return frozenset(found), advert
+
+
+def named(post: Post, names: dict[str, int]) -> Post:
+    """The post with its links to "@channel/5" as "<chat id>/5", so that a link to a post is the
+    same thing as its repost. ``names`` maps usernames to chat ids."""
+    links = set()
+    for link in post.links:
+        name, slash, message_id = link.partition("/")
+        chat_id = names.get(name[1:]) if name.startswith("@") else None
+        links.add(f"{chat_id}{slash}{message_id}" if chat_id else link)
+    return replace(post, links=frozenset(links))
 
 
 def entities_of(message: Any, text: str) -> list[tuple[Any, str]]:
@@ -147,7 +157,7 @@ def entities_of(message: Any, text: str) -> list[tuple[Any, str]]:
     return [(e, del_surrogate(raw[e.offset : e.offset + e.length])) for e in message.entities or []]
 
 
-def to_posts(chat_id: int, messages: Iterable[Any], names: dict[str, int]) -> list[Post]:
+def to_posts(chat_id: int, messages: Iterable[Any]) -> list[Post]:
     """A channel's messages as posts: the parts of an album are one."""
     albums: dict[int, list[Any]] = defaultdict(list)
     for m in messages:
@@ -159,7 +169,7 @@ def to_posts(chat_id: int, messages: Iterable[Any], names: dict[str, int]) -> li
         links: set[str] = set()
         advert = False
         for m in parts:
-            own, paid = links_of(m, names)
+            own, paid = links_of(m)
             links |= own
             advert |= paid
         first, forwarded = parts[0], parts[0].fwd_from
@@ -358,9 +368,10 @@ def usual_views(posts: list[Post], now: datetime) -> dict[tuple[int, int], float
     posts of, gets no value rather than a guess.
     """
     values = {p.key: (p.chat_id, age_group(p, now), math.log(p.views)) for p in posts if p.views}
-    per_channel = Counter(c for c, _, _ in values.values())
     per_age = Counter(a for _, a, _ in values.values())
-    values = {key: v for key, v in values.items() if per_channel[v[0]] >= MIN_BASELINE and per_age[v[1]] >= MIN_AT_AGE}
+    values = {key: v for key, v in values.items() if per_age[v[1]] >= MIN_AT_AGE}
+    per_channel = Counter(c for c, _, _ in values.values())
+    values = {key: v for key, v in values.items() if per_channel[v[0]] >= MIN_BASELINE}
     channel: dict[int, float] = defaultdict(float)
     age: dict[int, float] = defaultdict(float)
     for _ in range(10):

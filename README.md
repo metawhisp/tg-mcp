@@ -5,14 +5,21 @@ account, not a bot. Built on [Telethon](https://codeberg.org/Lonami/Telethon) an
 MCP Python SDK.
 
 Your assistant can read your chats, notice when someone tags you, wait for people's replies,
-listen to voice messages and draft answers in your voice. It writes to Telegram only where you
-have allowed it.
+listen to voice messages and draft answers in your voice. It can do nearly everything else a
+Telegram account can, and writes only where you have allowed it.
 
 - **Your tags, around the clock.** Real `@you` tags from groups go into a queue on disk while
   the server runs, even when no client is connected.
 - **Live conversation.** `wait_for_reply` waits for a person and lets them finish a thought
   that takes several messages.
-- **Read-only until you say otherwise.** Four access levels, a list of chats it may write to,
+- **Channel radar.** The same news in many of your channels becomes one story: who had it first,
+  who picked it up and how fast, and which posts took off compared with what is usual there.
+- **Who owes whom.** Questions you have not answered, promises you have not kept, and the same
+  from the other side.
+- **"You did not write this."** A draft is compared with your own messages in that very chat.
+- **Your "yes" from the phone.** The exact text and the recipient come to your Saved Messages,
+  and the message goes out only when you answer "yes".
+- **Read-only until you say otherwise.** Five access levels, a list of chats it may write to,
   and a journal line before every write.
 - **Private voice transcription** on Apple silicon: the audio never leaves your Mac.
 - **stdio and HTTP.** HTTP needs a token and refuses foreign web pages.
@@ -97,7 +104,11 @@ send_to = ["me", "@friend", -1001234567890]
 | `draft` | putting a draft into any chat's input field; you press send yourself |
 | `send` | messages, files, reactions and scheduled messages, only in the chats of `send_to` |
 | `manage` | editing and deleting your own messages, in the same chats |
+| `full` | everything else an account can do: moderation, folders, contacts, profile, privacy, stories, joining and leaving |
 
+- `send_to` covers whatever other people can see happen in a chat: a message, a vote, a read mark,
+  a ban. What only you see (a muted chat, a folder, a contact's name) needs only the level, and so
+  does your own profile.
 - `"me"` is your Saved Messages. `"*"` is every chat: an assistant misled by a message it has
   read could then write to anybody.
 - A `@username` is looked up once and then keeps meaning that account, even if the name is later
@@ -108,7 +119,23 @@ send_to = ["me", "@friend", -1001234567890]
 
 Tools above your level are not offered to the client at all.
 
+### Ask me first
+
+`send_after_yes` writes to a chat that is not in `send_to`, one message at a time, each with your
+consent. It needs `level = "send"` and `"me"` in `send_to`.
+
+1. The assistant proposes a text. A reminder with the recipient and the exact text arrives in your
+   Saved Messages, so your phone can notify you.
+2. Answer that message with "yes" and it goes out. "No" or silence sends nothing. Any other answer
+   sends nothing either and goes back to the assistant as a comment.
+
+While a question is open, the server writes nothing else into Saved Messages, so the assistant
+cannot answer for you. Another program signed in to your account could: Telegram shows its messages
+and yours the same way.
+
 ## Tools
+
+Your client sees the everyday tools below. The rest are found with `find_action`.
 
 | | Tool | What it does |
 |---|---|---|
@@ -119,17 +146,46 @@ Tools above your level are not offered to the client at all.
 | | `unread_digest` | Unread chats: who, where, whether it is addressed to you or asks you something |
 | | `view_media` | Shows a photo, an image, a PDF or a video's preview frame |
 | | `transcribe_voice` | Voice message, video note or audio to text, on your Mac |
+| | `message_details` | Link, views, reactions and who left them, who has read it, poll results, buttons |
+| | `list_members` | Members, admins, bots, banned and restricted people of a group |
+| | `chat_stats` | How a channel or group is doing: Telegram's statistics, if you may see them, and numbers measured over the last 100 posts |
 | | `download_file` | Saves a file into the download folder |
+| **Overview** | `channel_radar` | One story across your channels; posts that took off |
+| | `open_loops`, `close_loop` | Who waits for whose answer in private chats; settle an item |
+| | `dossier` | One person on a page: profile, common chats, who writes more and answers faster, open questions, links |
 | **Tags** | `wait_for_mentions`, `ack_mentions` | Tags waiting for you; mark them handled |
 | **Conversation** | `wait_for_reply` | Waits for a person's reply |
 | **Your voice** | `style_profile` | How you write to a given chat, measured on your own messages |
+| | `check_draft` | What in a draft you hardly ever do in that chat, with numbers |
 | | `export_messages` | Your own messages for a period, to a JSONL file |
 | **`draft`** | `save_draft` | Puts text into a chat's input field |
-| **`send`** | `send_message`, `send_file`, `react`, `schedule_message` | |
+| **`send`** | `send_message`, `send_file`, `react`, `schedule_message`, `forward_messages`, `mark_read` | |
+| | `send_after_yes` | [Asks you first](#ask-me-first) |
 | **`manage`** | `edit_message`, `delete_message` | Your own messages only |
 | **`groups`** | `create_group`, `add_members`, `create_invite_link` | Up to 20 people a call; says who was not added and why |
 | | `set_admin` | Gives a member exactly the rights you name, or takes them away |
+| **`full`** | `set_chat_state` | Mute, archive, pin, mark as unread |
+| **Everything else** | `find_action`, `describe_action` | Look for an action in plain words; see what it takes |
+| | `read_action`, `run_action` | Call one that only reads; call one that changes something |
 | **Service** | `get_me`, `status` | The account; connection, queue, exports, access level |
+
+**The tools found by search**, by the level they need:
+
+| | |
+|---|---|
+| `read` | drafts, scheduled messages, folders, contacts, blocked people, stories and who saw yours, stickers, saved GIFs, frames of a video, invite links, join requests, admin log, privacy, devices, translation, summaries |
+| `send` | polls, votes, albums, voice messages, places, stickers and GIFs, pins, bot buttons, cancelling a scheduled message |
+| `full` | stories, folders, contacts, blocking, joining and leaving, bans and mutes, join requests, topics, the look and rules of a chat, privacy, profile |
+
+**And plain Telegram methods.** Of the 856 methods of the Telegram API that Telethon 1.46 knows,
+572 can be called by name through `read_action` and `run_action`, with the same levels, send list
+and journal. The others are closed whatever the settings say: payments, stars and gifts for money,
+the password, the phone number, logins, deleting the account, mini apps, calls, secret chats, and
+what only bots or the Telegram apps themselves need. A method added to Telegram later stays closed
+until somebody has looked at it. The whole list is in [methods.txt](src/tg_mcp/methods.txt).
+
+If your client loads tool descriptions on demand, `tools.show_all = true` lists every action as a
+tool of its own.
 
 **What counts as a tag:** a message in a group, not from a bot, with your `@username` or a
 mention linked to your account. A plain reply to you is not a tag. If the author edits the tag
@@ -137,6 +193,19 @@ away before you handle it, it leaves the queue.
 
 **How waiting works:** you pass the id of the last message you know and get `next_after_id` for
 the next call. The server remembers nothing in between, so no message comes twice.
+
+**How the overview tools decide.** `channel_radar` joins posts that repeat one another, link to
+the same page or share enough rare words. `open_loops` goes by question marks and by words of
+asking and promising, in Russian and English. Both are guesses, computed on your computer without
+a language model, and each item says what it rests on. Nothing gets marked as read. The radar
+needs a bit over a minute for 150 channels.
+
+## What it does not do
+
+- Secret chats: Telethon cannot open them.
+- Money in any form, and calls with sound or video.
+- Mini apps of bots, which would learn who you are.
+- Several accounts in one process: [each gets its own](#several-accounts).
 
 ## Voice messages
 
@@ -216,6 +285,8 @@ Over HTTP, also set another `port` in its `config.toml`, and give launchd anothe
 - **The journal** is `~/.config/tg-mcp/audit.jsonl`. Each write gets a line before it happens and
   one with the outcome, refusals included. It holds the text of what was written, edited and
   deleted, and is readable only by you.
+- **Closed for good.** No setting opens payments, the password, the phone number, logins or
+  deleting the account. The tokens Telegram uses to open its websites as you are cut out of answers.
 - **Files.** `send_file` reads only from the folders in `files.send_from` (by default, the
   download folder) and never sends `.env` or session files. `download_file` never overwrites
   and stops at `files.max_download_mb`.

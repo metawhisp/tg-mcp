@@ -155,9 +155,11 @@ def test_an_album_is_one_post_and_links_are_read_from_the_markup():
     ]
     for m in parts:
         m.grouped_id, m.views = 7, 100
-    (found,) = radar.to_posts(-10077, parts, {"news": -10088})
+    (found,) = radar.to_posts(-10077, parts)
     assert (found.message_id, found.ids, found.views) == (1, (1, 2), 100)
-    assert found.links == {"site.test/long", "site.test/x", "-10088/15"}
+    assert found.links == {"site.test/long", "site.test/x", "@news/15"}
+    assert radar.named(found, {"news": -10088}).links == {"site.test/long", "site.test/x", "-10088/15"}
+    assert radar.named(found, {}).links == found.links, "a channel that is not among these"
 
 
 def test_marked_advertising_is_seen():
@@ -166,7 +168,7 @@ def test_marked_advertising_is_seen():
         "сюда", id=2, sender=None, post=True, entities=[types.MessageEntityTextUrl(0, 4, "https://bank.test/?erid=2Vt")]
     )
     news = make_message("Рынок рекламы вырос на треть, говорят в отрасли", id=3, sender=None, post=True)
-    assert [p.advert for p in radar.to_posts(1, [label, hidden, news], {})] == [True, True, False]
+    assert [p.advert for p in radar.to_posts(1, [label, hidden, news])] == [True, True, False]
 
 
 # -- what took off -------------------------------------------------------------
@@ -315,3 +317,35 @@ async def test_a_rate_limit_does_not_lose_what_was_read(followed):
     out = await look(app)
     assert out["channels_read"] == 3 and out["stories_total"] == 1
     assert out["not_read"] == [{"chat": "Channel 4", "why": "Telegram rate limit: retry in 90 s"}]
+
+
+def test_a_channel_left_with_one_comparable_post_has_no_usual_views():
+    """Eight posts of one channel, but only one of an age at which there is enough to compare with."""
+    crowd = [post(1 + n % 5, n, "", hours=30, views=1000) for n in range(40)]
+    lonely = [post(9, 100 + n, "", hours=1.5, views=50) for n in range(7)] + [post(9, 200, "", hours=30, views=50)]
+    found = radar.rises([*crowd, *lonely], NOW)
+    assert (9, 200) not in found and len(found) == 40
+
+
+async def test_a_link_to_a_post_is_known_even_if_its_channel_was_not_asked_about_before(tmp_path):
+    app, tg, _ = make_app(tmp_path, Access.READ)
+    chats = {}
+    for n, name in ((77, "first"), (78, "second")):
+        chats[name] = types.Channel(n, name, None, None, access_hash=1, broadcast=True, username=name)
+        tg.by_ref[f"@{name}"] = chats[name]
+    original = said("Сова поселилась в мэрии", 5, utils.get_peer_id(chats["first"]))
+    link = said("Вот это новость, смотрите https://t.me/first/5", 9, utils.get_peer_id(chats["second"]))
+    link.entities = [types.MessageEntityUrl(offset=26, length=20)]
+    for m in (original, link):
+        m.date = datetime.now(UTC) - timedelta(hours=1)
+
+    class Client(FakeClient):
+        async def get_messages(self, entity, **kw):
+            return [original] if entity.username == "first" else [link]
+
+    tg.client = Client()
+    server = build_server(app)
+    await server.call_tool("channel_radar", {"channels": ["@second"]})
+    out = payload(await server.call_tool("channel_radar", {"channels": ["@first", "@second"]}))
+    (story,) = out["stories"]
+    assert story["first"]["message_id"] == 5 and story["then"][0]["why"] == "link"
