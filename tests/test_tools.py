@@ -14,6 +14,7 @@ from telethon import errors, functions, utils
 from telethon.tl import types
 from test_server import journal, make_app, payload
 
+from tg_mcp import kit as kit_module
 from tg_mcp import server as server_module
 from tg_mcp.config import Access
 from tg_mcp.server import build_server
@@ -73,7 +74,6 @@ async def test_login_codes_never_reach_the_client(app_with):
     assert out["messages"][0]["id"] == 1 and "12345" not in str(out) and "hidden" in out["messages"][0]["text"]
     # Finding or not finding the message by a guessed code would give the code away as well.
     assert (await call(app, "search", query="12345", chat=777000))["messages"] == []
-    assert (await call(app, "search", query="12345"))["messages"] == []
     assert "12345" not in str(await call(app, "wait_for_reply", chat=777000, after_id=0, settle=1))
     with pytest.raises(ToolError, match="login code"):
         await call(app, "view_media", chat=777000, message_id=1)
@@ -321,7 +321,7 @@ async def test_a_chat_named_twice_is_exported_once(app_with):
 )
 async def test_a_waiting_call_keeps_telling_the_client_it_is_alive(app_with, monkeypatch, tool, args):
     """Claude Code drops an HTTP call after five minutes without an answer or progress."""
-    monkeypatch.setattr(server_module, "HEARTBEAT_S", 0.05)
+    monkeypatch.setattr(kit_module, "HEARTBEAT_S", 0.05)
     app, tg, _ = app_with()
     tg.client.messages[1] = make_message("voice", id=1, out=True)
 
@@ -399,3 +399,20 @@ async def test_a_schedule_that_telegram_sent_at_once_says_so(app_with):
     later = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
     out = await call(app, "schedule_message", chat="me", text="hi", send_at=later)
     assert "scheduled_message_id" not in out and out["message_id"] == 7 and "at once" in out["note"]
+
+
+async def test_searching_all_chats_does_not_tell_that_a_guessed_login_code_exists(tmp_path):
+    """A hidden match used to shorten the page, and that answered "is this the code?"."""
+    app, tg, _ = make_app(tmp_path, Access.READ)
+    code = make_message("Login code: 12345", id=3, peer=types.PeerUser(777000), sender=777000)
+    plain = [make_message("12345", id=i, peer=types.PeerUser(OTHER_ID)) for i in (2, 1)]
+
+    async def iter_messages(entity, *, search, limit=None, **kw):
+        assert entity is None and search == "12345"
+        for m in [code, *plain][:limit]:
+            m._chat = None
+            yield m
+
+    tg.client.iter_messages = iter_messages
+    found = (await call(app, "search", query="12345", limit=2))["messages"]
+    assert [m["id"] for m in found] == [2, 1]

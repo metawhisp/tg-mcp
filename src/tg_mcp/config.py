@@ -37,14 +37,23 @@ CONFIG_TEMPLATE = """\
 # draft  - + save_draft (writes into the Telegram input field, sends nothing)
 # send   - + send_message, send_file, react, schedule_message
 # manage - + edit_message, delete_message (own messages only)
+# full   - + everything else an account can do: moderation, profile, contacts, folders,
+#          privacy, stories, joining and leaving. Money, the password, the phone number,
+#          logins and deleting the account stay closed at every level.
 level = "read"
-# Chats the send-level tools may write to: "me" (Saved Messages), a numeric chat id,
+# Chats the tools may write to: "me" (Saved Messages), a numeric chat id,
 # "@username", or "*" for any chat. Empty list = nowhere. A @username is looked up once
 # and then keeps meaning that account, even if somebody else takes the name later.
 send_to = ["me"]
 # true = + create_group, add_members, set_admin, create_invite_link (needs level "send"
 # or higher). They work on groups in send_to and on groups this server created.
 groups = false
+
+[tools]
+# Everyday tools are always listed. The rest, and every other action of Telegram, are found
+# with find_action. true = list each of them as a tool of its own: hundreds of tools, only for
+# clients that load tool descriptions on demand.
+show_all = false
 
 [files]
 # Relative paths are inside the tg-mcp home folder.
@@ -77,6 +86,7 @@ class Access(enum.IntEnum):
     DRAFT = 1
     SEND = 2
     MANAGE = 3
+    FULL = 4
 
     @classmethod
     def parse(cls, value: str) -> Access:
@@ -99,6 +109,7 @@ class Config:
     access: Access = Access.READ
     send_to: tuple[str, ...] = ("me",)
     groups: bool = False
+    show_all: bool = False
     download_dir: Path = field(default_factory=Path)
     export_dir: Path = field(default_factory=Path)
     send_from: tuple[Path, ...] = ()
@@ -330,6 +341,7 @@ def load_config(home: Path | None = None) -> Config:
 def _from_toml(home: Path, data: dict[str, Any]) -> Config:
     access, files = _Table(data, "access"), _Table(data, "files")
     http, transcribe = _Table(data, "http"), _Table(data, "transcribe")
+    tools = _Table(data, "tools")
     if data:
         raise ConfigError(f"unknown section: {next(iter(data))}")
 
@@ -345,6 +357,7 @@ def _from_toml(home: Path, data: dict[str, Any]) -> Config:
         access=Access.parse(access.text("level", "read")),
         send_to=send_to,
         groups=access.flag("groups"),
+        show_all=tools.flag("show_all"),
         download_dir=_resolve_dir(home, files.text("download_dir", "files"), "files"),
         export_dir=_resolve_dir(home, files.text("export_dir", "exports"), "exports"),
         send_from=tuple(_resolve_dir(home, p, "files") for p in files.items("send_from", [])),
@@ -357,6 +370,6 @@ def _from_toml(home: Path, data: dict[str, Any]) -> Config:
         transcribe_language=transcribe.text("language", "") or None,
         transcribe_max_minutes=transcribe.number("max_minutes", 120, 1, 1440),
     )
-    for table in (access, files, http, transcribe):
+    for table in (access, files, http, transcribe, tools):
         table.finish()
     return with_http(cfg)

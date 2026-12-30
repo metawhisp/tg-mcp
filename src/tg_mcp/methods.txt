@@ -1,0 +1,857 @@
+# Every method of the Telegram API, classified by hand.
+#
+# One line: rule, method, what it does (the words `find_action` searches).
+#
+#   read    nobody can notice it and nothing changes
+#   draft   level draft
+#   send    level send; every chat in the fields must be in access.send_to
+#   full    level full; the same
+#   blind   level full and send_to = ["*"]: it reaches people or chats, or makes Telegram open
+#           an address, without naming them in a way the server can check
+#
+# Closed at every level:
+#
+#   money   paying, gifts that cost something, balances, payment details, the wallet
+#   login   sign-in, password, phone number, sessions, account deletion, keys that give access
+#   calls   the sound and encryption of calls, which need a real Telegram app
+#   secret  secret chats, whose keys live on the device that opened them
+#   bots    only bots may call it
+#   apps    bookkeeping of the Telegram apps themselves; it would disturb this server
+#   tool    a tool of this server does it with checks the plain method cannot have
+#
+# A [section] with a rule after it closes all its methods. A method that is not listed here,
+# because Telegram added it later, is closed until somebody has looked at it.
+
+[account]
+login  acceptAuthorization  Telegram Passport: hand your identity documents to a service
+login  cancelPasswordEmail  Cancel the recovery email of the password
+login  changeAuthorizationSettings  Confirm a new login or change what a session may do
+login  changePhone  Move the account to another phone number
+read   checkUsername  Check whether a username is free for your profile
+full   clearRecentEmojiStatuses  Clear the list of recently used emoji statuses
+login  confirmBotConnection  Let a business bot into your private chats
+login  confirmPasswordEmail  Confirm the recovery email of the password
+login  confirmPhone  Confirm the phone number with a code
+full   createBusinessChatLink  Create a business link that opens a chat with you and a prepared text
+full   createTheme  Create a colour theme for the apps
+login  declinePasswordReset  Cancel a pending password reset
+login  deleteAccount  Delete the whole Telegram account
+full   deleteAutoSaveExceptions  Remove per-chat exceptions for auto-saving media
+full   deleteBusinessChatLink  Delete a business chat link
+login  deletePasskey  Delete a passkey used to sign in
+login  deleteSecureValue  Delete documents from Telegram Passport
+full   deleteWebBrowserSettingsExceptions  Remove site exceptions of the built-in browser
+full   disablePeerConnectedBot  Take a chat away from the connected business bot
+full   editBusinessChatLink  Change a business chat link
+login  finishTakeoutSession  End a data export session
+read   getAccountTTL  After how many days of inactivity the account deletes itself
+login  getAllSecureValues  Read all Telegram Passport documents
+login  getAuthorizationForm  Telegram Passport request form of a service
+read   getAuthorizations  Active sessions: devices and apps logged in to the account
+read   getAutoDownloadSettings  Settings of automatic media download
+read   getAutoSaveSettings  Settings of automatic saving of media to the gallery
+bots   getBotBusinessConnection  Connection of a business bot
+read   getBusinessChatLinks  Your business chat links
+read   getChannelDefaultEmojiStatuses  Suggested emoji statuses for channels
+read   getChannelRestrictedStatusEmojis  Emoji not allowed as a channel status
+read   getChatThemes  Themes a chat can have
+read   getCollectibleEmojiStatuses  Collectible emoji statuses you own
+read   getConnectedBots  Business bots connected to the account
+read   getContactSignUpNotification  Whether you hear about contacts who join Telegram
+read   getContentSettings  Whether sensitive content is shown
+read   getDefaultBackgroundEmojis  Suggested emoji for the profile background
+read   getDefaultEmojiStatuses  Suggested emoji statuses
+read   getDefaultGroupPhotoEmojis  Suggested emoji for group photos
+read   getDefaultProfilePhotoEmojis  Suggested emoji for profile photos
+read   getGlobalPrivacySettings  Global privacy: archive strangers, hide read time, who may write
+read   getMultiWallPapers  Details of several wallpapers
+read   getNotifyExceptions  Chats whose notification settings differ from the default
+read   getNotifySettings  Notification settings of a chat or of a kind of chats
+money  getPaidMessagesRevenue  Stars a person paid to write to you
+login  getPasskeys  Passkeys used to sign in
+login  getPassword  Two-step verification state
+login  getPasswordSettings  Two-step verification settings and recovery email
+read   getPrivacy  Who can see your last seen, phone, photo, or call and invite you
+read   getReactionsNotifySettings  Notifications about reactions
+read   getRecentEmojiStatuses  Recently used emoji statuses
+read   getSavedMusicIds  Ids of the music on your profile
+read   getSavedRingtones  Your notification sounds
+login  getSecureValue  Read a Telegram Passport document
+read   getTheme  Details of a colour theme
+read   getThemes  Colour themes you have installed
+login  getTmpPassword  Temporary password for payments
+read   getUniqueGiftChatThemes  Chat themes from collectible gifts
+read   getWallPaper  Details of a wallpaper
+read   getWallPapers  Available wallpapers
+read   getWebAuthorizations  Websites you are logged in to with Telegram
+read   getWebBrowserSettings  Settings of the built-in browser
+login  initPasskeyRegistration  Start adding a passkey
+login  initTakeoutSession  Start an export of all account data
+full   installTheme  Switch the apps to a colour theme
+full   installWallPaper  Install a wallpaper
+login  invalidateSignInCodes  Make login codes unusable
+login  registerDevice  Register a device for push notifications
+login  registerPasskey  Add a passkey
+full   reorderUsernames  Change the order of your usernames
+full   reportPeer  Report a user, group or channel to Telegram
+full   reportProfilePhoto  Report a profile photo to Telegram
+login  resendPasswordEmail  Send the recovery email code again
+login  resetAuthorization  End another session of the account
+full   resetNotifySettings  Reset all notification settings
+login  resetPassword  Start resetting the two-step password
+full   resetWallPapers  Reset the wallpapers
+login  resetWebAuthorization  Log out of one website
+login  resetWebAuthorizations  Log out of all websites
+read   resolveBusinessChatLink  What a business chat link contains
+full   saveAutoDownloadSettings  Change automatic media download
+full   saveAutoSaveSettings  Change automatic saving of media to the gallery
+full   saveMusic  Add music to your profile or take it off
+full   saveRingtone  Add or remove a notification sound
+login  saveSecureValue  Store a Telegram Passport document
+full   saveTheme  Save or remove a colour theme
+full   saveWallPaper  Save or remove a wallpaper
+login  sendChangePhoneCode  Send a code for changing the phone number
+login  sendConfirmPhoneCode  Send a code that confirms the phone number
+login  sendVerifyEmailCode  Send a code to verify an email address
+login  sendVerifyPhoneCode  Send a code to verify a phone number
+login  setAccountTTL  After how long without activity the account deletes itself
+login  setAuthorizationTTL  After how long idle sessions end
+full   setContactSignUpNotification  Hear about contacts who join Telegram, or not
+full   setContentSettings  Show or hide sensitive content
+tool   setGlobalPrivacySettings  Change global privacy, archive strangers, hide read time: use set_privacy
+full   setMainProfileTab  Which tab your profile opens with
+full   setPrivacy  Change who can see your last seen, photo and bio, or call and invite you
+full   setReactionsNotifySettings  Change notifications about reactions
+full   toggleConnectedBotPaused  Pause the business bot in a chat
+money  toggleNoPaidMessagesException  Let a person write to you without paying stars
+full   toggleSponsoredMessages  Show or hide ads (Premium)
+full   toggleUsername  Turn one of your usernames on or off
+full   toggleWebBrowserSettingsException  Site exception of the built-in browser
+login  unregisterDevice  Remove a device from push notifications
+full   updateBirthday  Set your birthday
+full   updateBusinessAwayMessage  Automatic away message of a business account
+full   updateBusinessGreetingMessage  Automatic greeting message of a business account
+full   updateBusinessIntro  Start page of an empty chat with your business account
+full   updateBusinessLocation  Address of your business
+full   updateBusinessWorkHours  Opening hours of your business
+full   updateColor  Colour of your name and profile
+login  updateConnectedBot  Let a business bot read and answer your private chats
+login  updateDeviceLocked  Tell Telegram this device is locked
+full   updateEmojiStatus  Emoji status next to your name
+full   updateNotifySettings  Mute or unmute a chat, change its sound and previews
+login  updatePasswordSettings  Change the two-step password
+full   updatePersonalChannel  Channel shown on your profile
+full   updateProfile  Change your first name, last name and bio
+full   updateStatus  Appear online or offline
+full   updateTheme  Change a colour theme you made
+full   updateUsername  Change your username
+full   updateWebBrowserSettings  Change the built-in browser
+full   uploadRingtone  Upload a notification sound
+full   uploadTheme  Upload a colour theme file
+full   uploadWallPaper  Upload a wallpaper
+login  verifyEmail  Verify an email address with a code
+login  verifyPhone  Verify a phone number with a code
+
+[aicompose]
+full   createTone  Create a writing tone for Telegram's AI editor
+full   deleteTone  Delete a writing tone of the AI editor
+read   getTone  Details of a writing tone of the AI editor
+read   getToneExample  Example text in a writing tone
+read   getTones  Writing tones of the AI editor
+full   saveTone  Save or remove a writing tone
+full   updateTone  Change a writing tone
+
+[auth] login
+
+[bots]
+full   addPreviewMedia  Add a preview picture to the page of your bot
+full   addUsername  Give your bot another username
+full   allowSendMessage  Allow a bot to write to you
+bots   answerWebhookJSONQuery  Answer a webhook query
+read   canSendMessage  Whether a bot may write to you
+blind  checkDownloadFileParams  Check a file a mini app wants to download
+read   checkUsername  Check whether a bot username is free
+full   createBot  Create a new bot
+full   deletePreviewMedia  Delete a preview picture of your bot
+full   editAccessSettings  Who may use your bot
+full   editPreviewMedia  Replace a preview picture of your bot
+login  exportBotToken  Token of a bot, which gives full control of it
+read   getAccessSettings  Who may use your bot
+read   getAdminedBots  Bots you own
+bots   getBotCommands  Commands of the calling bot
+read   getBotInfo  Name, bio and description of your bot
+bots   getBotMenuButton  Menu button of the calling bot
+read   getBotRecommendations  Bots similar to a bot
+read   getPopularAppBots  Popular mini apps
+read   getPreviewInfo  Preview pictures of your bot by language
+read   getPreviewMedias  Preview pictures of a bot
+login  getRequestedWebViewButton  Button a mini app asked for
+login  invokeWebViewCustomMethod  Call a method of a mini app in your name
+full   removeUsername  Take a username away from your bot
+full   reorderPreviewMedias  Change the order of a bot's preview pictures
+full   reorderUsernames  Change the order of a bot's usernames
+bots   requestWebViewButton  Prepare a button for a mini app
+bots   resetBotCommands  Reset the commands of the calling bot
+bots   sendCustomRequest  Custom request of a bot
+bots   setBotBroadcastDefaultAdminRights  Default channel admin rights a bot asks for
+bots   setBotCommands  Set the commands of the calling bot
+bots   setBotGroupDefaultAdminRights  Default group admin rights a bot asks for
+full   setBotInfo  Change the name, bio or description of your bot
+bots   setBotMenuButton  Set the menu button of the calling bot
+full   setCustomVerification  Verify a chat on behalf of an organisation
+bots   setJoinChatResults  Answer a join request as a guard bot
+full   toggleUserEmojiStatusPermission  Let a bot change your emoji status
+full   toggleUsername  Turn a username of your bot on or off
+money  updateStarRefProgram  Affiliate programme of a bot
+bots   updateUserEmojiStatus  Change a person's emoji status as a bot
+
+[channels]
+read   checkSearchPostsFlood  How many free searches over public posts are left
+read   checkUsername  Check whether a username is free for a channel or group
+full   convertToGigagroup  Turn a supergroup into a broadcast group; cannot be undone
+full   createChannel  Create a channel or a supergroup
+full   deactivateAllUsernames  Turn off all usernames of a channel
+full   deleteChannel  Delete a channel or supergroup for everybody
+full   deleteHistory  Clear the history of a channel or supergroup
+full   deleteMessages  Delete messages in a channel or supergroup, other people's too
+full   deleteParticipantHistory  Delete everything one member wrote in a supergroup
+full   editAdmin  Give or take admin rights in a channel or supergroup
+full   editBanned  Ban, kick, mute, restrict or unban a member
+full   editLocation  Location of a group tied to a place
+full   editPhoto  Change the photo of a channel or supergroup
+full   editTitle  Rename a channel or supergroup
+read   exportMessageLink  Link to a message in a channel or supergroup
+read   getAdminLog  Recent actions of admins: who deleted, banned, pinned, changed what
+read   getAdminedPublicChannels  Public channels and groups you own
+read   getChannelRecommendations  Channels similar to a channel
+read   getChannels  Basic info about channels and supergroups
+read   getFullChannel  Full info about a channel or supergroup
+read   getGroupsForDiscussion  Groups you can link to a channel for comments
+read   getInactiveChannels  Channels and supergroups you have not opened for long
+read   getLeftChannels  Channels and supergroups you have left
+read   getMessageAuthor  Who really wrote an anonymous post, for admins
+read   getMessages  Messages of a channel or supergroup by id
+read   getParticipant  One member of a channel or supergroup and their rights
+read   getParticipants  Members of a channel or supergroup, admins, banned people
+read   getSendAs  In whose name you can write in a chat
+full   inviteToChannel  Add people to a channel or supergroup
+full   joinChannel  Join a public channel or supergroup, subscribe
+full   leaveChannel  Leave a channel or supergroup, unsubscribe
+send   readHistory  Mark a channel or supergroup as read
+send   readMessageContents  Mark voice messages and videos as listened in a supergroup
+full   reorderUsernames  Change the order of a channel's usernames
+full   reportAntiSpamFalsePositive  Tell Telegram the anti-spam filter was wrong
+full   reportSpam  Report spam of a member of a supergroup
+full   restrictSponsoredMessages  Turn off ads in your channel
+read   searchPosts  Search posts of all public channels by hashtag or words
+full   setBoostsToUnblockRestrictions  Boosts that free a member from restrictions
+full   setDiscussionGroup  Link a group to a channel for comments
+full   setEmojiStickers  Custom emoji set of a supergroup
+full   setMainProfileTab  Which tab a channel's profile opens with
+full   setStickers  Sticker set of a supergroup
+full   toggleAntiSpam  Turn the anti-spam filter of a supergroup on or off
+full   toggleAutotranslation  Automatic translation of a channel
+full   toggleForum  Turn topics of a supergroup on or off
+full   toggleJoinRequest  New members need approval, or not
+full   toggleJoinToSend  Only members may write comments, or anybody
+full   toggleParticipantsHidden  Hide or show the member list
+full   togglePreHistoryHidden  Hide or show old messages to new members
+full   toggleSignatures  Sign posts with the author's name
+full   toggleSlowMode  Slow mode: seconds between messages of one member
+full   toggleUsername  Turn a username of a channel on or off
+full   toggleViewForumAsMessages  Show a forum as one chat
+full   updateColor  Colour of a channel
+full   updateEmojiStatus  Emoji status of a channel
+money  updatePaidMessagesPrice  Price in stars for writing to a chat
+full   updateUsername  Change the username of a channel, make it public or private
+
+[chatlists]
+read   checkChatlistInvite  What a shared folder link contains
+full   deleteExportedInvite  Delete a link to a shared folder
+full   editExportedInvite  Change a link to a shared folder
+full   exportChatlistInvite  Create a link that shares a folder of chats
+read   getChatlistUpdates  New chats in a shared folder you joined
+read   getExportedInvites  Links to a shared folder
+read   getLeaveChatlistSuggestions  Chats to leave together with a shared folder
+full   hideChatlistUpdates  Dismiss new chats of a shared folder
+blind  joinChatlistInvite  Join the chats of a shared folder by its link
+full   joinChatlistUpdates  Join new chats of a shared folder
+full   leaveChatlist  Leave a shared folder and its chats
+
+[communities]
+full   create  Create a community of chats
+read   getJoinedCommunities  Communities you are in
+read   getParticipantJoinedChats  Chats of a community a person is in
+read   getPeerLinkRequests  Chats that asked to join a community
+full   toggleAllPeerLinkRequestApproval  Answer all chats that asked to join a community
+full   toggleCommunityCollapsedInDialogs  Collapse a community in the chat list
+full   toggleParticipantBanned  Ban or unban a person in a whole community
+full   togglePeerLink  Add a chat to a community or remove it
+full   togglePeerLinkRequestApproval  Answer a chat that asked to join a community
+
+[contacts]
+login  acceptContact  Share your phone number with somebody who added you
+full   addContact  Add a person to contacts or rename a contact
+full   block  Block a user
+blind  blockFromReplies  Block somebody who answered you in comments
+full   deleteByPhones  Delete contacts by phone number
+full   deleteContacts  Delete contacts
+full   editCloseFriends  Change the list of close friends
+login  exportContactToken  Temporary link that adds you as a contact
+money  exportNoPaidMessagesToken  Link that lets people write to you without paying stars
+read   getBirthdays  Birthdays of contacts
+read   getBlocked  Blocked users
+read   getContactIDs  Ids of your contacts
+read   getContacts  Your contacts with names and phone numbers
+blind  getLocated  People nearby; shows them your location
+login  getSaved  Contacts saved during a data export
+read   getSponsoredPeers  Ads in the search results
+read   getStatuses  Who of your contacts was online when
+read   getTopPeers  People, groups and bots you use most
+blind  importContactToken  Add a contact by a temporary link
+blind  importContacts  Add contacts by phone number
+money  importNoPaidMessagesToken  Write to somebody without paying stars
+full   resetSaved  Delete the contacts Telegram has synced from the phone
+full   resetTopPeerRating  Remove a chat from the most used ones
+read   resolvePhone  Find a user by phone number
+read   resolveUsername  Find a user, group or channel by username
+read   search  Search people, groups and channels by name, contacts and all of Telegram
+full   setBlocked  Replace the whole list of blocked users
+full   toggleTopPeers  Turn the most used chats on or off
+full   unblock  Unblock a user
+full   updateContactNote  Private note about a contact
+
+[ephemeral]
+full   deleteAllWelcomeMessages  Delete all welcome messages of a chat
+blind  deleteMessage  Delete a message only one person sees
+full   deleteWelcomeMessage  Delete a welcome message of a chat
+blind  editMessage  Edit a message only one person sees
+full   getCallbackAnswer  Press a button under a message only you see
+read   getWelcomeMessages  Welcome messages of a chat
+full   reportMessage  Report a message only you see
+blind  sendMessage  Send a message only one person sees
+
+[folders]
+full   editPeerFolders  Move chats to the archive or back
+
+[fragment]
+read   getCollectibleInfo  When a collectible username or number was bought and for how much
+
+[help]
+login  acceptTermsOfService  Accept Telegram's terms of service
+full   dismissSuggestion  Dismiss a hint of the Telegram app
+apps   editUserInfo  Notes of Telegram support about a user
+read   getAppConfig  Limits and switches of the Telegram apps
+read   getAppUpdate  Whether a Telegram app has an update
+apps   getCdnConfig  Servers for files of big channels
+read   getConfig  Limits of Telegram and its servers
+read   getCountriesList  Countries and their phone codes
+read   getDeepLinkInfo  What a t.me or tg:// link does
+read   getInviteText  Text that invites people to Telegram
+read   getNearestDc  Your country and nearest Telegram server
+read   getPassportConfig  Document types by country for Telegram Passport
+read   getPeerColors  Colours of names
+read   getPeerProfileColors  Colours of profiles
+read   getPremiumPromo  What Telegram Premium gives
+read   getPromoData  Channel promoted by the proxy
+read   getRecentMeUrls  Recent t.me links
+read   getSupport  Telegram support account
+read   getSupportName  Name of Telegram support
+read   getTermsOfServiceUpdate  New terms of service
+read   getTimezonesList  Time zones
+apps   getUserInfo  Notes of Telegram support about a user
+full   hidePromoData  Hide the channel promoted by the proxy
+apps   saveAppLog  Send statistics of an app
+bots   setBotUpdatesStatus  Pending updates of a bot
+
+[langpack]
+read   getDifference  Changes in a translation of the Telegram apps
+read   getLangPack  Translation of the Telegram apps
+read   getLanguage  A language of the Telegram apps
+read   getLanguages  Languages of the Telegram apps
+read   getStrings  Strings of a translation of the Telegram apps
+
+[messages]
+secret acceptEncryption  Accept a secret chat
+login  acceptUrlAuth  Log in to a website with Telegram
+full   addChatUser  Add a person to a basic group
+send   addPollAnswer  Add an answer to a poll
+send   appendTodoList  Add tasks to a checklist
+read   checkChatInvite  What group or channel an invite link leads to
+read   checkHistoryImport  Whether an exported chat from another app can be imported
+read   checkHistoryImportPeer  Whether history can be imported into a chat
+read   checkQuickReplyShortcut  Whether a quick reply name can be used
+login  checkUrlAuthMatchCode  Code of a login on a website
+full   clearAllDrafts  Delete the drafts of all chats
+full   clearRecentReactions  Clear recent reactions
+full   clearRecentStickers  Clear recent stickers
+apps   clickSponsoredMessage  Count a click on an ad
+read   composeMessageWithAI  Rewrite, correct or translate a text with Telegram's AI
+blind  composeRichMessageWithAI  Rewrite a formatted text with Telegram's AI
+full   createChat  Create a basic group
+full   createForumTopic  Create a topic in a forum
+login  declineUrlAuth  Refuse a login on a website
+full   deleteChat  Delete a basic group
+full   deleteChatUser  Remove a person from a basic group or leave it
+full   deleteExportedChatInvite  Delete an invite link
+full   deleteFactCheck  Delete a fact check of a post
+full   deleteHistory  Delete the history of a chat, for you or for both sides
+blind  deleteMessages  Delete messages in private chats and basic groups by id
+full   deleteParticipantReaction  Delete a member's reaction
+full   deleteParticipantReactions  Delete all reactions of a member
+blind  deletePhoneCallHistory  Delete the history of calls
+full   deletePollAnswer  Delete an answer of a poll
+full   deleteQuickReplyMessages  Delete messages of a quick reply
+full   deleteQuickReplyShortcut  Delete a quick reply
+full   deleteRevokedExportedChatInvites  Delete all revoked invite links
+full   deleteSavedHistory  Delete a tab of Saved Messages
+full   deleteScheduledMessages  Cancel scheduled messages
+full   deleteTopicHistory  Delete a topic of a forum with its messages
+secret discardEncryption  End a secret chat
+full   editChatAbout  Change the description of a group or channel
+full   editChatAdmin  Make a member of a basic group its admin
+login  editChatCreator  Give a group or channel to another owner; needs the password
+full   editChatDefaultBannedRights  What all members of a group may do
+full   editChatParticipantRank  Title next to a member's name
+full   editChatPhoto  Change the photo of a basic group
+full   editChatTitle  Rename a basic group
+full   editExportedChatInvite  Change or revoke an invite link
+full   editFactCheck  Add a fact check to a post
+full   editForumTopic  Rename, close, reopen or hide a topic of a forum
+bots   editInlineBotMessage  Edit a message sent through an inline bot
+bots   editInlineBotMessageWidgetData  Data of a widget sent through an inline bot
+full   editMessage  Edit your message, its media or buttons, or reschedule it
+bots   editMessageWidgetData  Data of a widget in a message
+full   editQuickReplyShortcut  Rename a quick reply
+bots   editWidgetData  Data of a widget
+full   exportChatInvite  Create an invite link
+full   faveSticker  Add a sticker to favourites or remove it
+tool   forwardMessages  Forward messages to another chat: use forward_messages
+read   getAdminsWithInvites  Admins who made invite links
+read   getAllDrafts  Drafts of all chats
+read   getAllStickers  Sticker sets you have installed
+read   getArchivedStickers  Archived sticker sets
+read   getAttachMenuBot  A bot of the attachment menu
+read   getAttachMenuBots  Bots of the attachment menu
+read   getAttachedStickers  Stickers on a photo or video
+read   getAvailableEffects  Message effects
+read   getAvailableReactions  Reactions that exist
+read   getBotApp  Details of a mini app
+full   getBotCallbackAnswer  Press a button under a bot's message
+full   getBotWidgetQueryAnswer  Ask a widget of a bot
+read   getChatInviteImporters  Who joined by an invite link and who asks to join
+read   getChats  Basic info about basic groups
+read   getCommonChats  Groups you share with a person
+read   getCustomEmojiDocuments  Custom emoji by id
+read   getDefaultHistoryTTL  Self-destruct timer of new chats
+read   getDefaultTagReactions  Suggested tags for Saved Messages
+secret getDhConfig  Parameters of secret chat keys
+read   getDialogFilters  Your chat folders
+read   getDialogUnreadMarks  Chats marked as unread
+read   getDialogs  Your chats with unread counters
+read   getDiscussionMessage  Comment thread of a channel post
+read   getDocumentByHash  Find a GIF or file by its checksum
+read   getEmojiGameInfo  Dice game
+read   getEmojiGroups  Groups of emoji
+read   getEmojiKeywords  Words for emoji
+read   getEmojiKeywordsDifference  Changes in the words for emoji
+read   getEmojiKeywordsLanguages  Languages of the words for emoji
+read   getEmojiProfilePhotoGroups  Emoji groups for profile photos
+read   getEmojiStatusGroups  Emoji groups for statuses
+read   getEmojiStickerGroups  Emoji groups for stickers
+read   getEmojiStickers  Custom emoji sets you have installed
+read   getEmojiURL  Page for suggesting emoji words
+read   getExportedChatInvite  Details of an invite link
+read   getExportedChatInvites  Invite links of an admin
+read   getExtendedMedia  Whether paid media was unlocked
+read   getFactCheck  Fact checks of posts
+read   getFavedStickers  Favourite stickers
+read   getFeaturedEmojiStickers  Featured custom emoji sets
+read   getFeaturedStickers  Featured sticker sets
+read   getForumTopics  Topics of a forum
+read   getForumTopicsByID  Topics of a forum by id
+read   getFullChat  Full info about a basic group
+read   getFutureChatCreatorAfterLeave  Who will own a group if you leave
+bots   getGameHighScores  High scores of a game
+read   getHistory  Messages of a chat
+send   getInlineBotResults  Ask an inline bot, e.g. @gif or @pic
+bots   getInlineGameHighScores  High scores of a game sent through a bot
+read   getMaskStickers  Mask stickers
+read   getMessageEditData  Whether a message can be edited
+read   getMessageReactionsList  Who reacted to a message and how
+read   getMessageReadParticipants  Who has read a message in a small group
+read   getMessages  Messages of private chats and basic groups by id
+read   getMessagesReactions  Current reactions of messages
+read   getMessagesViews  View counters of posts
+read   getMyStickers  Sticker sets you made
+read   getOldFeaturedStickers  Older featured sticker sets
+read   getOnlines  How many members of a group are online
+read   getOutboxReadDate  When a person read your message
+read   getPaidReactionPrivacy  In whose name paid reactions are sent
+read   getPeerDialogs  Unread counters and state of given chats
+read   getPeerSettings  Actions Telegram suggests for a chat: report, add, block
+read   getPersonalChannelHistory  Posts of the channel on a person's profile
+read   getPinnedDialogs  Pinned chats
+read   getPinnedSavedDialogs  Pinned tabs of Saved Messages
+read   getPollResults  Current results of a poll
+read   getPollVotes  Who voted for what in a public poll
+read   getPreparedInlineMessage  A message a mini app prepared for sharing
+read   getQuickReplies  Your quick replies
+read   getQuickReplyMessages  Messages of a quick reply
+read   getRecentLocations  Live locations in a chat
+read   getRecentReactions  Reactions you used recently
+read   getRecentStickers  Stickers you used recently
+read   getReplies  Comments of a post or replies of a thread
+read   getRichMessage  A long formatted message in full
+read   getSavedDialogs  Tabs of Saved Messages by original chat
+read   getSavedDialogsByID  Given tabs of Saved Messages
+read   getSavedGifs  Your saved GIFs
+read   getSavedHistory  Messages of one tab of Saved Messages
+read   getSavedReactionTags  Your tags in Saved Messages
+read   getScheduledHistory  Messages scheduled in a chat
+read   getScheduledMessages  Scheduled messages by id
+read   getSearchCounters  How many photos, videos, links and files a chat has
+read   getSearchResultsCalendar  Media of a chat by day
+read   getSearchResultsPositions  Where in a chat its media are
+read   getShareThemeBackdrops  Backgrounds for sharing a post
+apps   getSplitRanges  Ranges for a data export
+read   getSponsoredMessages  Ads of a channel
+read   getStickerSet  Stickers of a set
+read   getStickers  Stickers for an emoji
+read   getSuggestedDialogFilters  Suggested chat folders
+read   getTopReactions  Most used reactions
+read   getTranscriptionLangs  Languages of Telegram's speech recognition
+read   getUnreadMentions  Unread messages that mention you
+read   getUnreadPollVotes  New votes in your polls
+read   getUnreadReactions  New reactions to your messages
+blind  getWebPage  Instant view of a web page; Telegram opens the address
+blind  getWebPagePreview  Preview of a link; Telegram opens the address
+read   getWidgetPublicData  Public data of a widget
+full   hideAllChatJoinRequests  Accept or decline all join requests
+full   hideChatJoinRequest  Accept or decline a join request
+full   hidePeerSettingsBar  Hide the bar with report and add buttons
+blind  importChatInvite  Join a group or channel by an invite link
+full   initHistoryImport  Start importing a chat from another app
+full   installStickerSet  Install a sticker set
+full   markDialogUnread  Mark a chat as unread
+full   migrateChat  Turn a basic group into a supergroup
+login  prolongWebView  Keep a mini app open
+send   rateTranscribedAudio  Rate Telegram's speech recognition
+send   readDiscussion  Mark comments as read
+secret readEncryptedHistory  Mark a secret chat as read
+full   readFeaturedStickers  Mark featured sticker sets as seen
+send   readHistory  Mark a private chat or basic group as read
+send   readMentions  Mark mentions in a chat as read
+blind  readMessageContents  Mark voice messages as listened in private chats
+send   readPollVotes  Mark poll votes as seen
+send   readReactions  Mark reactions as seen
+send   readSavedHistory  Mark direct messages of a channel as read
+apps   receivedMessages  Confirm receipt of messages
+secret receivedQueue  Confirm receipt of secret messages
+full   reorderPinnedDialogs  Change the order of pinned chats
+full   reorderPinnedForumTopics  Change the order of pinned topics
+full   reorderPinnedSavedDialogs  Change the order of pinned tabs of Saved Messages
+full   reorderQuickReplies  Change the order of quick replies
+full   reorderStickerSets  Change the order of sticker sets
+full   report  Report messages to Telegram
+secret reportEncryptedSpam  Report a secret chat
+apps   reportMessagesDelivery  Confirm delivery of messages
+apps   reportMusicListen  Statistics of listening to music
+full   reportReaction  Report a reaction
+apps   reportReadMetrics  Statistics of reading
+full   reportSpam  Report a chat with a stranger as spam
+apps   reportSponsoredMessage  Report an ad
+login  requestAppWebView  Open a mini app in your name
+login  requestChatJoinWebView  Open a mini app that decides on a join request
+secret requestEncryption  Start a secret chat
+login  requestMainWebView  Open the main mini app of a bot in your name
+login  requestSimpleWebView  Open a mini app from a keyboard button
+login  requestUrlAuth  Ask to log in to a website
+login  requestWebView  Open a mini app in your name
+full   saveDefaultSendAs  In whose name you write in a chat by default
+draft  saveDraft  Save a draft in a chat
+full   saveGif  Save a GIF or remove it
+bots   savePreparedInlineMessage  Prepare a message for sharing from a mini app
+full   saveRecentSticker  Add a sticker to recent ones or remove it
+read   search  Search messages of a chat by words, sender, kind of media and date
+read   searchCustomEmoji  Custom emoji for an emoji
+read   searchEmojiStickerSets  Search custom emoji sets by name
+tool   searchGlobal  Search messages of all chats: use search
+read   searchSentMedia  Search files you have sent
+read   searchStickerSets  Search sticker sets by name
+read   searchStickers  Search stickers by words
+full   sendBotRequestedPeer  Share a user or chat a bot asked for
+secret sendEncrypted  Send a message to a secret chat
+secret sendEncryptedFile  Send a file to a secret chat
+secret sendEncryptedService  Send a service message to a secret chat
+send   sendInlineBotResult  Send a result of an inline bot
+send   sendMedia  Send a photo, file, poll, checklist, location, contact or dice
+send   sendMessage  Send a message with formatting, effects or a schedule
+send   sendMultiMedia  Send an album
+money  sendPaidReaction  Send a paid reaction, which costs stars
+send   sendQuickReplyMessages  Send a quick reply
+send   sendReaction  React to a message, several reactions too
+full   sendScheduledMessages  Send scheduled messages now
+send   sendScreenshotNotification  Tell the other side a screenshot was taken
+send   sendVote  Vote in a poll or take the vote back
+login  sendWebViewData  Send data of a mini app to its bot
+bots   sendWebViewResultMessage  Message of a mini app as a bot
+bots   setBotCallbackAnswer  Answer a pressed button as a bot
+bots   setBotGuestChatResult  Answer in a guest chat as a bot
+bots   setBotPrecheckoutResults  Confirm an order as a bot
+bots   setBotShippingResults  Shipping options as a bot
+bots   setBotWidgetQueryAnswer  Answer a widget as a bot
+full   setChatAvailableReactions  Which reactions a chat allows
+full   setChatTheme  Colour theme of a private chat, for both sides
+full   setChatWallPaper  Wallpaper of a chat
+full   setDefaultHistoryTTL  Self-destruct timer of new chats
+full   setDefaultReaction  Your quick reaction
+secret setEncryptedTyping  Typing in a secret chat
+bots   setGameScore  Score of a game as a bot
+full   setHistoryTTL  Self-destruct timer of a chat
+bots   setInlineBotResults  Results of an inline bot
+bots   setInlineGameScore  Score of a game sent through a bot
+full   setShareTheme  Look of shared posts of a chat
+send   setTyping  Show "typing", "recording a voice message" and the like
+send   startBot  Start a bot, with a parameter if needed
+full   startHistoryImport  Finish importing a chat from another app
+tool   summarizeText  Short summary of a long message by Telegram's AI: use summarize
+full   toggleBotInAttachMenu  Add a bot to the attachment menu or remove it
+full   toggleDialogFilterTags  Show folder names on chats
+full   toggleDialogPin  Pin a chat at the top of the chat list or unpin it
+full   toggleNoForwards  Forbid or allow forwarding and saving from a chat
+money  togglePaidReactionPrivacy  In whose name a paid reaction shows
+full   togglePeerTranslations  Turn the translation bar of a chat on or off
+full   toggleSavedDialogPin  Pin a tab of Saved Messages
+full   toggleStickerSets  Archive, restore or remove several sticker sets
+money  toggleSuggestedPostApproval  Accept or decline a suggested paid post
+send   toggleTodoCompleted  Tick tasks of a checklist
+read   transcribeAudio  Speech of a voice message to text on Telegram's servers
+full   transcribeAudioFile  Speech of a file to text on Telegram's servers
+tool   translateRichMessage  Translate a formatted message with Telegram: use translate
+tool   translateText  Translate a text or messages with Telegram: use translate
+full   uninstallStickerSet  Remove a sticker set
+full   unpinAllMessages  Unpin all messages of a chat or topic
+full   updateDialogFilter  Create, change or delete a chat folder
+full   updateDialogFiltersOrder  Change the order of chat folders
+full   updatePinnedForumTopic  Pin or unpin a topic of a forum
+full   updatePinnedMessage  Pin or unpin a message
+full   updateSavedReactionTag  Name a tag of Saved Messages
+secret uploadEncryptedFile  Upload a file for a secret chat
+full   uploadImportedMedia  Media of an imported chat
+send   uploadMedia  Upload media to use in a message later
+apps   viewSponsoredMessage  Count a view of an ad
+
+[payments]
+money  applyGiftCode  Use a gift code of Telegram Premium
+money  assignAppStoreTransaction  Purchase in the App Store
+money  assignPlayMarketTransaction  Purchase in Google Play
+bots   botCancelStarsSubscription  Cancel a subscription as a bot
+money  canPurchaseStore  Whether something can be bought in the store
+money  changeStarsSubscription  Cancel or renew a subscription paid with stars
+money  checkCanSendGift  Whether a gift can be bought
+money  checkGiftCode  What a gift code gives
+money  clearSavedInfo  Delete saved payment details
+money  connectStarRefBot  Join an affiliate programme
+money  convertStarGift  Turn a gift into stars
+money  craftStarGift  Combine gifts into another one
+money  createOnrampSession  Buy cryptocurrency
+full   createStarGiftCollection  Create a collection of gifts on a profile
+money  deleteStarGift  Delete a gift
+full   deleteStarGiftCollection  Delete a collection of gifts
+money  depositStarGift  Put a collectible gift on a profile
+money  displayStarGift  Show a collectible gift
+money  editConnectedStarRefBot  Leave an affiliate programme
+money  exportInvoice  Create an invoice link
+money  fulfillStarsSubscription  Pay for a subscription
+money  getBankCardData  Bank of a card
+money  getConnectedStarRefBot  An affiliate programme you are in
+money  getConnectedStarRefBots  Affiliate programmes you are in
+money  getCraftStarGifts  Gifts that can be combined
+read   getCurrencyRates  Exchange rates
+read   getGiveawayInfo  Rules and state of a giveaway
+money  getOnrampAvailability  Whether cryptocurrency can be bought
+money  getOnrampBaseCurrencies  Currencies for buying cryptocurrency
+money  getOnrampLimits  Limits for buying cryptocurrency
+money  getOnrampProviders  Sellers of cryptocurrency
+money  getOnrampQuote  Price of cryptocurrency
+money  getPaymentForm  Payment form of an invoice
+money  getPaymentReceipt  Receipt of a payment
+money  getPremiumGiftCodeOptions  Prices of gifted Premium
+read   getResaleStarGifts  Collectible gifts on sale
+money  getSavedInfo  Saved name, address and phone for payments
+read   getSavedStarGift  Details of gifts on a profile
+read   getSavedStarGifts  Gifts on the profile of a user or channel
+read   getStarGiftActiveAuctions  Gift auctions going on
+money  getStarGiftAuctionAcquiredGifts  Gifts you won in an auction
+read   getStarGiftAuctionState  State of a gift auction
+read   getStarGiftCollections  Collections of gifts on a profile
+read   getStarGiftUpgradeAttributes  Looks an upgraded gift can have
+read   getStarGiftUpgradePreview  Preview of an upgraded gift
+money  getStarGiftWithdrawalUrl  Take a gift out to the blockchain
+read   getStarGifts  Gifts that can be sent and their prices
+money  getStarsGiftOptions  Prices of gifted stars
+money  getStarsGiveawayOptions  Prices of a stars giveaway
+money  getStarsRevenueAdsAccountUrl  Ads account paid with stars
+money  getStarsRevenueStats  Earnings in stars
+money  getStarsRevenueWithdrawalUrl  Withdraw earnings
+money  getStarsStatus  Balance of stars
+money  getStarsSubscriptions  Subscriptions paid with stars
+money  getStarsTopupOptions  Prices of stars
+money  getStarsTransactions  Transactions in stars
+money  getStarsTransactionsByID  Transactions in stars by id
+money  getSuggestedStarRefBots  Affiliate programmes to join
+read   getUniqueStarGift  Details of a collectible gift
+read   getUniqueStarGiftValueInfo  Estimated value of a collectible gift
+money  launchPrepaidGiveaway  Start a paid giveaway
+bots   refundStarsCharge  Refund a payment as a bot
+full   reorderStarGiftCollections  Change the order of gift collections
+money  resolveStarGiftOffer  Answer an offer for a gift
+full   saveStarGift  Show a gift on your profile or hide it
+money  sendPaymentForm  Pay an invoice
+money  sendStarGiftOffer  Offer to buy a gift
+money  sendStarsForm  Pay with stars
+full   toggleChatStarGiftNotifications  Notifications about gifts to a channel
+full   toggleStarGiftsPinnedToTop  Pin gifts on a profile
+money  transferStarGift  Give a collectible gift to somebody
+full   updateStarGiftCollection  Change a collection of gifts
+money  updateStarGiftPrice  Put a gift on sale
+money  upgradeStarGift  Upgrade a gift
+money  validateRequestedInfo  Check an order
+money  withdrawStarGift  Take a gift out to the blockchain
+
+[phone]
+calls  acceptCall  Answer a call
+calls  checkGroupCall  Keep a joined video chat alive
+calls  confirmCall  Finish setting up a call
+blind  createConferenceCall  Create a group call by link
+full   createGroupCall  Start or schedule a video chat or live stream in a group or channel
+blind  declineConferenceCallInvite  Decline an invitation to a group call
+calls  deleteConferenceCallParticipants  Remove people from an encrypted call
+full   deleteGroupCallMessages  Delete messages of a video chat
+full   deleteGroupCallParticipantMessages  Delete all messages of a person in a video chat
+calls  discardCall  Hang up
+full   discardGroupCall  End a video chat
+full   editGroupCallParticipant  Mute or unmute somebody in a video chat
+full   editGroupCallTitle  Rename a video chat
+full   exportGroupCallInvite  Link to a video chat
+calls  getCallConfig  Settings of calls
+read   getGroupCall  Details of a video chat
+calls  getGroupCallChainBlocks  Encryption of a group call
+read   getGroupCallJoinAs  In whose name you can join a video chat
+read   getGroupCallStars  Stars given in a video chat
+read   getGroupCallStreamChannels  Streams of a video chat
+login  getGroupCallStreamRtmpUrl  Address and key for streaming into a chat
+read   getGroupParticipants  Who is in a video chat
+full   inviteConferenceCallParticipant  Invite somebody to a group call
+full   inviteToGroupCall  Invite people to a video chat
+calls  joinGroupCall  Join a video chat with sound
+calls  joinGroupCallPresentation  Share the screen in a video chat
+calls  leaveGroupCall  Leave a video chat
+calls  leaveGroupCallPresentation  Stop sharing the screen
+calls  receivedCall  Confirm an incoming call
+calls  requestCall  Call somebody
+calls  saveCallDebug  Technical log of a call
+calls  saveCallLog  Technical log of a call as a file
+full   saveDefaultGroupCallJoinAs  In whose name you join video chats of a chat
+full   saveDefaultSendAs  In whose name you write in a video chat
+calls  sendConferenceCallBroadcast  Encryption of a group call
+calls  sendGroupCallEncryptedMessage  Encrypted message of a group call
+full   sendGroupCallMessage  Write a message in a video chat
+calls  sendSignalingData  Connection of a call
+calls  setCallRating  Rate the quality of a call
+full   startScheduledGroupCall  Start a scheduled video chat now
+full   toggleGroupCallRecord  Start or stop recording a video chat
+full   toggleGroupCallSettings  Who may speak and write in a video chat
+full   toggleGroupCallStartSubscription  Be reminded of a scheduled video chat
+
+[photos]
+full   deletePhotos  Delete your profile photos
+read   getUserPhotos  Profile photos of a user
+full   updateProfilePhoto  Make an earlier photo your profile photo, or remove it
+full   uploadContactProfilePhoto  Set a photo for a contact or suggest one to them
+full   uploadProfilePhoto  Upload a new profile photo or video
+
+[premium]
+full   applyBoost  Boost a channel or group
+read   getBoostsList  Who boosted a channel or group
+read   getBoostsStatus  Level and boosts of a channel or group
+read   getMyBoosts  Your boosts and where they are
+read   getUserBoosts  Boosts a person gave a channel or group
+
+[smsjobs] apps
+
+[stats]
+read   getBroadcastStats  Statistics of a channel: growth, views, sources
+read   getMegagroupStats  Statistics of a supergroup: members, messages, top authors
+read   getMessagePublicForwards  Public reposts of a post
+read   getMessageStats  Statistics of a post: views and reactions over time
+read   getPollStats  Statistics of a poll
+read   getStoryPublicForwards  Public reposts of a story
+read   getStoryStats  Statistics of a story
+read   loadAsyncGraph  Load a graph of the statistics
+
+[stickers]
+full   addStickerToSet  Add a sticker to your set
+full   changeSticker  Change the emoji or keywords of your sticker
+full   changeStickerPosition  Move a sticker inside your set
+read   checkShortName  Whether a sticker set name is free
+full   createStickerSet  Create a sticker or custom emoji set
+full   deleteStickerSet  Delete your sticker set
+full   removeStickerFromSet  Remove a sticker from your set
+full   renameStickerSet  Rename your sticker set
+full   replaceSticker  Replace a sticker of your set
+full   setStickerSetThumb  Cover of your sticker set
+read   suggestShortName  Suggested short name for a sticker set
+
+[stories]
+full   activateStealthMode  Watch stories without being seen (Premium)
+read   canSendStory  Whether a story can be posted now
+full   createAlbum  Create an album of stories
+full   deleteAlbum  Delete an album of stories
+full   deleteStories  Delete stories
+blind  editStory  Edit a story or who sees it
+read   exportStoryLink  Link to a story
+read   getAlbumStories  Stories of an album
+read   getAlbums  Albums of stories
+read   getAllReadPeerStories  Up to which story you have watched each person
+read   getAllStories  Active stories of everybody you follow
+read   getChatsToSend  Channels and groups where you can post stories
+read   getPeerMaxIDs  Last story of given users
+read   getPeerStories  Active stories of a user or channel
+read   getPinnedStories  Stories kept on a profile
+read   getStoriesArchive  Archive of your stories
+read   getStoriesByID  Stories by id
+read   getStoriesViews  View counters of stories
+read   getStoryReactionsList  Reactions and reposts of a story
+read   getStoryViewsList  Who watched your story
+send   incrementStoryViews  Count your view of a story
+send   readStories  Mark stories as watched; the author sees it
+full   reorderAlbums  Change the order of story albums
+full   report  Report a story
+read   searchPosts  Search public stories by hashtag or place
+send   sendReaction  React to a story
+blind  sendStory  Post a story
+blind  startLive  Start a live story
+full   toggleAllStoriesHidden  Hide the stories of everybody you follow
+full   togglePeerStoriesHidden  Hide the stories of a person
+full   togglePinned  Keep stories on the profile or take them off
+full   togglePinnedToTop  Pin stories at the top of the profile
+full   updateAlbum  Change an album of stories
+
+[toncenter] money
+
+[updates] apps
+
+[upload] apps
+
+[users]
+read   getFullUser  Full profile of a user: bio, birthday, common chats, personal channel
+read   getRequirementsToContact  Whether writing to people needs Premium or stars
+read   getSavedMusic  Music on the profile of a user
+read   getSavedMusicByID  Given music on the profile of a user
+read   getUsers  Basic info about users: names, online status, premium
+bots   setSecureValueErrors  Errors in Telegram Passport documents
+send   suggestBirthday  Suggest a person to add their birthday
+
+[wallet] money

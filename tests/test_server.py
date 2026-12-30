@@ -36,7 +36,11 @@ READ_TOOLS = {
     "style_profile",
     "export_messages",
     "status",
+    "find_action",
+    "describe_action",
+    "read_action",
 }
+DRAFT_TOOLS = {"save_draft", "run_action"}
 SEND_TOOLS = {"send_message", "send_file", "react", "schedule_message"}
 MANAGE_TOOLS = {"edit_message", "delete_message"}
 
@@ -145,9 +149,10 @@ def journal(app):
     ("level", "expected"),
     [
         (Access.READ, READ_TOOLS),
-        (Access.DRAFT, READ_TOOLS | {"save_draft"}),
-        (Access.SEND, READ_TOOLS | {"save_draft"} | SEND_TOOLS),
-        (Access.MANAGE, READ_TOOLS | {"save_draft"} | SEND_TOOLS | MANAGE_TOOLS),
+        (Access.DRAFT, READ_TOOLS | DRAFT_TOOLS),
+        (Access.SEND, READ_TOOLS | DRAFT_TOOLS | SEND_TOOLS),
+        (Access.MANAGE, READ_TOOLS | DRAFT_TOOLS | SEND_TOOLS | MANAGE_TOOLS),
+        (Access.FULL, READ_TOOLS | DRAFT_TOOLS | SEND_TOOLS | MANAGE_TOOLS),
     ],
 )
 async def test_tools_registered_by_access_level(tmp_path, level, expected):
