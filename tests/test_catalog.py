@@ -536,7 +536,7 @@ async def test_automatic_messages_reach_whoever_writes_so_no_list_covers_them(tm
 async def test_no_from_telegram_is_a_failure_in_plain_calls_too(tmp_path):
     server, tg, app = full(tmp_path)
     tg.client.answers[functions.messages.SaveDraftRequest] = False
-    with pytest.raises(ToolError, match="Telegram answered no"):
+    with pytest.raises(ToolError, match="Telegram changed nothing"):
         await run(server, "messages.saveDraft", {"peer": "me", "message": "x"})
     assert journal(app)[-1]["ok"] is False
 

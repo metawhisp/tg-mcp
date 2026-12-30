@@ -21,8 +21,8 @@ from .kit import (
     Kit,
     MessageId,
     TopicId,
-    agreed,
     check_text,
+    ensured,
     fit,
     is_forum,
     reply,
@@ -121,10 +121,10 @@ def register(kit: Kit) -> None:
                 if last is None:
                     newest = await client.get_messages(entity, limit=1, reply_to=topic_id)
                     last = newest[0].id if newest else topic_id
-                await kit.change(functions.messages.ReadDiscussionRequest(entity, topic_id, last))
+                reading = client(functions.messages.ReadDiscussionRequest(entity, topic_id, last))
             else:
-                agreed(await client.send_read_acknowledge(entity, max_id=up_to or 0, clear_mentions=up_to is None))
-            return {"read": True}
+                reading = client.send_read_acknowledge(entity, max_id=up_to or 0, clear_mentions=up_to is None)
+            return await ensured(reading, {"read": True})
 
         def broadcast(entity: Any) -> bool:
             return bool(getattr(entity, "broadcast", False))

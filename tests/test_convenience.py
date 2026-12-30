@@ -145,6 +145,7 @@ class Client(FakeClient):
 
     async def send_read_acknowledge(self, entity, **kw):
         self.read.append((utils.get_peer_id(entity), kw))
+        return self.answers.get(functions.channels.ReadHistoryRequest, True)
 
     async def iter_drafts(self):
         for d in self.drafts:
@@ -1023,15 +1024,33 @@ async def test_joining_says_what_happened(with_tools):
         (functions.messages.UpdateDialogFilterRequest, "delete_folder", {"folder_id": 2}),
         (functions.contacts.BlockRequest, "block_user", {"user": "@friend"}),
         (functions.messages.EditChatAboutRequest, "edit_chat", {"chat": FORUM_ID, "about": "x"}),
-        (functions.messages.ReadDiscussionRequest, "mark_read", {"chat": FORUM_ID, "topic_id": 4, "up_to": 9}),
     ],
 )
 async def test_no_from_telegram_is_not_a_success(with_tools, request_type, name, args):
     app, tg = with_tools()
     tg.client.answers[request_type] = False
-    with pytest.raises(ToolError, match="Telegram answered no"):
+    with pytest.raises(ToolError, match="Telegram changed nothing"):
         await call(app, name, **args)
     assert journal(app)[-1]["ok"] is False
+
+
+@pytest.mark.parametrize(
+    ("request_type", "name", "args", "told"),
+    [
+        (functions.messages.ReadDiscussionRequest, "mark_read", {"chat": FORUM_ID, "topic_id": 4, "up_to": 9}, "read"),
+        (functions.channels.ReadHistoryRequest, "mark_read", {"chat": "@news"}, "read"),
+        (functions.contacts.UnblockRequest, "block_user", {"user": "@friend", "blocked": False}, "blocked"),
+    ],
+)
+async def test_what_is_so_already_is_no_failure(with_tools, request_type, name, args, told):
+    """Seen live: Telegram says false to a read mark on a read chat and to unblocking somebody not blocked."""
+    app, tg = with_tools()
+    tg.client.answers[request_type] = False
+    out = await call(app, name, **args)
+    assert out[told] is (told == "read") and out["changed"] is False
+    assert journal(app)[-1]["ok"] is True
+    del tg.client.answers[request_type]
+    assert "changed" not in await call(app, name, **args)
 
 
 async def test_what_was_done_before_a_failure_is_named(with_tools):

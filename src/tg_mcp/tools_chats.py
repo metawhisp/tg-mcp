@@ -15,7 +15,7 @@ from telethon.tl import types
 
 from .config import Access
 from .guard import Denied
-from .kit import DESTRUCTIVE, LOCAL, READ, WRITE, Chat, Kit, fit, new_id, only_group, parse_when, reply, steps
+from .kit import DESTRUCTIVE, LOCAL, READ, WRITE, Chat, Kit, ensured, fit, new_id, only_group, parse_when, reply, steps
 from .rawcall import to_json
 from .serialize import display_name, iso, message_link, person_brief
 from .telegram import INVITE_LINK
@@ -288,9 +288,11 @@ def register(kit: Kit) -> None:
         person = await kit.person(user)
 
         async def action(entity: Any) -> dict[str, Any]:
-            call = functions.contacts.BlockRequest if blocked else functions.contacts.UnblockRequest
-            await kit.change(call(utils.get_input_peer(entity)))
-            return {"name": display_name(entity), "blocked": blocked}
+            peer, state = utils.get_input_peer(entity), {"name": display_name(entity), "blocked": blocked}
+            if not blocked:
+                return await ensured(client(functions.contacts.UnblockRequest(peer)), state)
+            await kit.change(functions.contacts.BlockRequest(peer))
+            return state
 
         return reply(await kit.guarded("block_user", person.id, {"blocked": blocked}, action))
 

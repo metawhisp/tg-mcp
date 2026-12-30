@@ -12,7 +12,7 @@ import functools
 import itertools
 import json
 import logging
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -176,10 +176,16 @@ def steps() -> Iterator[list[str]]:
 
 
 def agreed(answer: Any) -> Any:
-    """The answer to a change. A bare "false" is how Telegram refuses without giving a reason."""
+    """The answer to a change. A bare "false" says that nothing changed, and not why."""
     if answer is False:
-        raise ValueError("Telegram answered no and gave no reason; nothing was changed")
+        raise ValueError("Telegram changed nothing: it is so already, or it refused without giving a reason")
     return answer
+
+
+async def ensured(sending: Awaitable[Any], state: dict[str, Any]) -> dict[str, Any]:
+    """The state a request brings about, for requests that Telegram answers with "false" when it
+    is so already; then with ``changed: false``."""
+    return state if await sending is not False else {**state, "changed": False}
 
 
 def updates_in(answer: Any) -> list[Any]:
