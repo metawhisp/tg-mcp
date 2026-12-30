@@ -11,7 +11,7 @@ import contextlib
 import functools
 import itertools
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,7 +27,7 @@ from telethon.tl import types
 
 from .config import Access, Config
 from .export import ExportJob
-from .guard import AuditLog, Denied, SendList, inside, not_secret
+from .guard import AuditLog, Denied, Question, SendList, inside, not_secret
 from .media import MediaError
 from .mentions import tag_reason
 from .serialize import chat_brief, display_name, has_login_codes, iso, message_dict
@@ -67,6 +67,7 @@ class App:
         self.transport = transport
         self.audit = AuditLog(cfg.audit_path)
         self.send_list = SendList(cfg.send_to, store)
+        self.question = Question()
         self.transcriber = Transcriber(cfg, store)
         self.exports: dict[str, ExportJob] = {}
         self.export_tasks: set[asyncio.Task] = set()
@@ -289,6 +290,19 @@ class Kit:
             raise denied
         return chat_id
 
+    @contextlib.contextmanager
+    def attempt(self, tool: str, chats: Collection[int], /, **fields: Any) -> Iterator[Any]:
+        """One write into ``chats`` between two journal lines, and never into Saved Messages while
+        the owner is being asked something there."""
+        with contextlib.ExitStack() as stack:
+            if self.me_id in chats:
+                try:
+                    stack.enter_context(self.app.question.writing())
+                except Denied as exc:
+                    self.app.audit.refused(tool, exc, **fields)
+                    raise
+            yield stack.enter_context(self.app.audit.attempt(tool, **fields))
+
     async def guarded(
         self,
         tool: str,
@@ -315,7 +329,7 @@ class Kit:
             chat_id = await self.check_target(tool, entity, details, created_groups=created_groups)
         if before is not None:
             details = {**details, **await before(entity)}
-        with self.app.audit.attempt(tool, chat_id=chat_id, **details) as attempt:
+        with self.attempt(tool, {chat_id}, chat_id=chat_id, **details) as attempt:
             result = await action(entity)
             attempt.done(result={k: v for k, v in result.items() if k not in secret})
         return {"chat_id": chat_id, **result}

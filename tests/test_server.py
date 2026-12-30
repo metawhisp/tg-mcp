@@ -20,6 +20,7 @@ from tg_mcp.telegram import ChatNotFound
 
 READ_TOOLS = {
     "channel_radar",
+    "check_draft",
     "open_loops",
     "close_loop",
     "dossier",
@@ -48,7 +49,15 @@ READ_TOOLS = {
     "read_action",
 }
 DRAFT_TOOLS = {"save_draft", "run_action"}
-SEND_TOOLS = {"send_message", "send_file", "react", "schedule_message", "forward_messages", "mark_read"}
+SEND_TOOLS = {
+    "send_message",
+    "send_after_yes",
+    "send_file",
+    "react",
+    "schedule_message",
+    "forward_messages",
+    "mark_read",
+}
 MANAGE_TOOLS = {"edit_message", "delete_message"}
 FULL_TOOLS = {"set_chat_state"}
 

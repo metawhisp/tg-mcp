@@ -10,7 +10,7 @@ import itertools
 import re
 import statistics
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -136,3 +136,87 @@ def profile(messages: Sequence[tuple[str, datetime]], *, examples: int = 8) -> d
         },
         "recent_examples": [t[:300] for t, _ in recent],
     }
+
+
+# -- does a draft sound like the owner -------------------------------------------
+
+MIN_COMPARE = 50  # messages; fewer say too little
+RARE = 10.0  # percent of the owner's messages
+MIN_WORDS = 5  # of a draft, for its vocabulary to mean something
+NEW_WORDS = 25.0  # percentage points above what is usual for the owner
+
+GREETING = re.compile(
+    r"^\W*(?:привет\w*|здравствуй\w*|добр(?:ый|ое|ого)\s+(?:день|дня|вечер|вечера|утро|утра|времени)|"
+    r"hi|hello|hey|dear|good (?:morning|afternoon|evening))\b",
+    re.IGNORECASE,
+)
+STOCK = re.compile(
+    r"стоит отметить|важно (?:понимать|отметить)|следует отметить|в современном мире|таким образом|в заключение|"
+    r"подводя итог|надеюсь,? (?:это|что это) поможет|(?:буду|будем) рад\w* помочь|"
+    r"если (?:у вас )?(?:будут|есть) вопросы|"
+    r"не стесняй\w+|отличный вопрос|благодар\w+ за (?:ваш|понимание|обращение)|в рамках|данн(?:ый|ая|ое|ого|ой|ом)\b|"
+    r"hope this (?:helps|finds you)|feel free to|(?:do not|don't) hesitate|happy to help|great question|"
+    r"\b(?:delve|leverage|seamless\w*|robust)\b|in conclusion|it(?:'s| is) worth noting",
+    re.IGNORECASE,
+)
+MARKUP = re.compile(r"\*\*|__|`|^\s*(?:[-•*—]|\d+[.)])\s", re.MULTILINE)
+LONG_WORD = re.compile(r"[^\W\d_]{4,}")
+
+# What a message can have; each is compared with how often the owner's own messages have it.
+HABITS: dict[str, Callable[[str], bool]] = {
+    "starts with a capital letter": lambda t: starts_lowercase(t) is False,
+    "starts with a small letter": lambda t: starts_lowercase(t) is True,
+    "ends with a full stop": lambda t: ending(t) == ".",
+    "has an exclamation mark": lambda t: "!" in t,
+    "ends with a smile )": lambda t: ending(t) in (")", "))"),
+    "has an emoji": lambda t: EMOJI.search(t) is not None,
+    "has a long dash": lambda t: "—" in t or " – " in t,
+    "has typographic quotes": lambda t: any(c in t for c in "«»“”„"),
+    "has the letter ё": lambda t: "ё" in t.lower(),
+    "has lists or markup": lambda t: MARKUP.search(t) is not None,
+    "has paragraphs": lambda t: "\n\n" in t.strip(),
+    "starts with a greeting": lambda t: GREETING.search(t) is not None,
+    "has stock phrases": lambda t: STOCK.search(t) is not None,
+    "swears": has_profanity,
+}
+
+
+def compare(draft: str, own: Sequence[str]) -> dict[str, Any]:
+    """What in the draft the owner hardly ever does; ``own`` are their messages, at least one."""
+    lengths = sorted(len(t.strip()) for t in own)
+    size = len(draft.strip())
+    p90 = lengths[min(len(lengths) - 1, int(0.9 * len(lengths)))]
+    unlike: list[dict[str, Any]] = []
+    as_long = _pct(sum(1 for n in lengths if n >= size), len(own))
+    if as_long <= RARE and size > p90:
+        unlike.append({"what": "is long", "owner_pct": as_long, "chars": size, "owner_p90": p90})
+    for what, has in HABITS.items():
+        if has(draft):
+            share = _pct(sum(1 for t in own if has(t)), len(own))
+            if share <= RARE:
+                unlike.append({"what": what, "owner_pct": share})
+                if what == "has stock phrases":
+                    unlike[-1]["found"] = sorted({m.group(0).lower() for m in STOCK.finditer(draft)})
+    words = _words(draft)
+    spoken = [_words(t) for t in own]
+    seen = Counter(w for said in spoken for w in said)
+    new = sorted(w for w in words if w not in seen)
+    # The yardstick: how many words of the owner's own message occur in none of their others.
+    usual = _pct(sum(1 for said in spoken for w in said if seen[w] == 1), sum(map(len, spoken)))
+    share = _pct(len(new), len(words))
+    if len(words) >= MIN_WORDS and share >= usual + NEW_WORDS:
+        unlike.append({"what": "has words never used here", "draft_pct": share, "owner_pct": usual, "words": new[:15]})
+    return {
+        "sounds_like_owner": not unlike,
+        "unlike_owner": unlike,
+        "owner_usually": {
+            "chars_median": statistics.median(lengths),
+            "chars_p90": p90,
+            "pct_start_lowercase": _pct(sum(1 for t in own if starts_lowercase(t)), len(own)),
+            "pct_no_final_mark": _pct(sum(1 for t in own if ending(t) == "none"), len(own)),
+        },
+    }
+
+
+def _words(text: str) -> set[str]:
+    return {w.replace("ё", "е") for w in LONG_WORD.findall(URL.sub(" ", text).lower())}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import re
 import secrets
 import threading
 import unicodedata
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +91,40 @@ class Attempt:
             self._log.write(self._tool, ok=ok, op=self._op, chat_id=self._fields.get("chat_id"), **fields)
         except OSError:
             log.exception("journal: the outcome of %s (op %s, ok=%s) was not recorded", self._tool, self._op, ok)
+
+
+class Question:
+    """A question to the owner in Saved Messages, answered there with yes or no.
+
+    The yes must not come from the one who asks: while a question is open, this server writes
+    nothing else into Saved Messages, and a question waits for writes that are under way.
+    """
+
+    def __init__(self) -> None:
+        self._open = False
+        self._writing = 0
+
+    @contextlib.contextmanager
+    def asking(self) -> Iterator[None]:
+        if self._open:
+            raise Denied("another message is already waiting for the owner's answer; one question at a time")
+        if self._writing:
+            raise Denied("something is still being sent to Saved Messages; ask again when it is done")
+        self._open = True
+        try:
+            yield
+        finally:
+            self._open = False
+
+    @contextlib.contextmanager
+    def writing(self) -> Iterator[None]:
+        if self._open:
+            raise Denied("Saved Messages is closed to this server while a message waits there for the owner's yes")
+        self._writing += 1
+        try:
+            yield
+        finally:
+            self._writing -= 1
 
 
 class SendList:

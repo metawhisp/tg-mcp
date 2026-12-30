@@ -316,7 +316,8 @@ async def run(kit: Kit, method: Method, params: dict[str, Any]) -> dict[str, Any
         raise
     chats = list(builder.chats)
     fields = {"params": params, "chats": chats, "chat_id": log_id if chats else None}
-    with audit.attempt(method.name, **fields) as attempt:
+    # Where a "blind" method writes is not known, so it may be Saved Messages too.
+    with kit.attempt(method.name, {*chats, kit.me_id} if method.rule == "blind" else chats, **fields) as attempt:
         await builder.upload()
         result = await _invoke(kit, request)
         attempt.done(result=type(result).__name__)
